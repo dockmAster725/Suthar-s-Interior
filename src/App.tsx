@@ -55,44 +55,30 @@ function progressToFrameIndex(progress: number, totalFrames: number): number {
   const maxIdx = Math.max(0, totalFrames - 1);
   if (maxIdx < 215) return progress * maxIdx;
 
-  // Give the bathroom + right-hand backlit wardrobe corridor (frames 199..209) ~3.3x slower scroll glide
-  // so viewers can clearly admire both the marble bath and glass wardrobe before entering the bedroom.
+  // Smoothly pace through the bathroom + opposite wardrobe corridor (frames 199..209)
   const entryEnd = 199;
   const corridorEnd = 209;
-  if (progress <= 0.78) {
-    return (progress / 0.78) * entryEnd;
+  if (progress <= 0.8) {
+    return (progress / 0.8) * entryEnd;
   }
-  if (progress <= 0.93) {
-    return entryEnd + ((progress - 0.78) / 0.15) * (corridorEnd - entryEnd);
+  if (progress <= 0.925) {
+    return entryEnd + ((progress - 0.8) / 0.125) * (corridorEnd - entryEnd);
   }
-  return corridorEnd + ((progress - 0.93) / 0.07) * (maxIdx - corridorEnd);
+  return corridorEnd + ((progress - 0.925) / 0.075) * (maxIdx - corridorEnd);
 }
 
-function getStageFocalPan(progress: number, isPortrait: boolean): number {
-  // Pan gently toward key architectural focal points during horizontal cropping
-  if (progress >= 0.77 && progress <= 0.955) {
-    const t = (progress - 0.77) / 0.185;
-    const corridorBias = Math.sin(t * Math.PI);
-    // Pan right past the bathroom doorway to showcase the illuminated wardrobe on the right
-    return 0.5 + (isPortrait ? 0.31 : 0.25) * corridorBias;
-  }
-  if (!isPortrait) return 0.5;
+function getMobileFocalPan(progress: number): number {
+  // Subtle balanced camera pan keeping doorway, seating core, dining turn, kitchen arch, and suite corridor centered
   if (progress < 0.25) return 0.5;
   if (progress < 0.55) {
     const t = (progress - 0.25) / 0.3;
     return 0.5 - 0.04 * Math.sin(t * Math.PI);
   }
-  if (progress < 0.77) {
-    const t = (progress - 0.55) / 0.22;
+  if (progress < 0.8) {
+    const t = (progress - 0.55) / 0.25;
     return 0.5 + 0.04 * Math.sin(t * Math.PI);
   }
   return 0.5;
-}
-
-function getCorridorWardrobeZoom(progress: number): number {
-  if (progress < 0.78 || progress > 0.945) return 1;
-  const t = (progress - 0.78) / 0.165;
-  return 1 + 0.065 * Math.sin(t * Math.PI);
 }
 
 function drawStageFrame(
@@ -113,23 +99,19 @@ function drawStageFrame(
   ctx.imageSmoothingQuality = 'high';
 
   // Full-bleed edge-to-edge coverage on BOTH portrait phones and landscape desktops (zero 16:9 black bars)
-  const corridorZoom = getCorridorWardrobeZoom(progress);
   let drawWidth = canvasWidth;
   let drawHeight = canvasHeight;
   let offsetX = 0;
   let offsetY = 0;
 
   if (imgRatio > canvasRatio) {
-    drawHeight = canvasHeight * corridorZoom;
-    drawWidth = drawHeight * imgRatio;
-    const focalPan = getStageFocalPan(progress, canvasRatio < 1);
+    drawHeight = canvasHeight;
+    drawWidth = canvasHeight * imgRatio;
+    const focalPan = canvasRatio < 1 ? getMobileFocalPan(progress) : 0.5;
     offsetX = (canvasWidth - drawWidth) * focalPan;
-    offsetY = (canvasHeight - drawHeight) * 0.5;
   } else {
-    drawWidth = canvasWidth * corridorZoom;
-    drawHeight = drawWidth / imgRatio;
-    const rightFocusPan = progress >= 0.78 && progress <= 0.945 ? 0.85 : 0.5;
-    offsetX = (canvasWidth - drawWidth) * rightFocusPan;
+    drawWidth = canvasWidth;
+    drawHeight = canvasWidth / imgRatio;
     offsetY = (canvasHeight - drawHeight) * 0.5;
   }
 
