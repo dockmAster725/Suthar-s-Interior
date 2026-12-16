@@ -1,4 +1,4 @@
-const CACHE_NAME = 'suthar-assets-v3';
+const CACHE_NAME = 'suthar-assets-v4';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());
