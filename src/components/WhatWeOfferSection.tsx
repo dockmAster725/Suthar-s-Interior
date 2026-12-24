@@ -119,7 +119,7 @@ export function WhatWeOfferSection({onConsult}: WhatWeOfferSectionProps) {
                     <div className="mt-2.5 pl-9 pr-2">
                       <p className="text-[13px] leading-relaxed text-[#434F48]">{item.description}</p>
                       <div className="mt-2.5 flex items-center justify-between gap-3">
-                        <span className="font-mono text-[10px] text-[#635345]">
+                        <span className="border-l-2 border-[#8E4B2A] pl-2 text-xs font-semibold tracking-tight text-[#1B2B24]">
                           {item.deliverables}
                         </span>
                         <button
@@ -215,8 +215,10 @@ export function WhatWeOfferSection({onConsult}: WhatWeOfferSectionProps) {
                   </p>
                 </div>
 
-                <div className="flex items-center justify-between gap-4 pt-1 sm:justify-end">
-                  <span className="font-mono text-[11px] text-[#56493E]">{item.deliverables}</span>
+                <div className="flex flex-col items-start gap-2 pt-2 sm:flex-row sm:items-center sm:justify-end sm:gap-4 sm:pt-1">
+                  <span className="border-l-2 border-[#8E4B2A] pl-2.5 text-[13px] font-semibold leading-snug tracking-tight text-[#1B2B24] sm:text-right sm:border-l-0 sm:border-r-2 sm:pl-0 sm:pr-2.5">
+                    {item.deliverables}
+                  </span>
                   <button
                     type="button"
                     onClick={() => onConsult(item.title)}

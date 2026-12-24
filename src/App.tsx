@@ -87,6 +87,7 @@ function drawStageFrame(
   canvasWidth: number,
   canvasHeight: number,
   progress = 0,
+  isSettled = true,
 ) {
   const {width: imgW, height: imgH} = getFrameDimensions(frame);
   if (!imgW || !imgH || !canvasWidth || !canvasHeight) return;
@@ -96,7 +97,7 @@ function drawStageFrame(
 
   ctx.globalAlpha = 1;
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingQuality = isSettled ? 'high' : 'low';
 
   // Full-bleed edge-to-edge coverage on BOTH portrait phones and landscape desktops (zero 16:9 black bars)
   let drawWidth = canvasWidth;
@@ -115,19 +116,37 @@ function drawStageFrame(
     offsetY = (canvasHeight - drawHeight) * 0.5;
   }
 
-  ctx.drawImage(frame, offsetX, offsetY, drawWidth, drawHeight);
+  ctx.drawImage(
+    frame,
+    Math.round(offsetX),
+    Math.round(offsetY),
+    Math.round(drawWidth),
+    Math.round(drawHeight),
+  );
 }
 
-function findNearestFrame(
-  frames: Array<LoadedFrame | null>,
+function findNearestDecodedIndex(
+  decodedMap: Map<number, ImageBitmap>,
+  fallbackFrames: Array<HTMLImageElement | null>,
   targetIndex: number,
-): LoadedFrame | null {
-  if (frames[targetIndex]) return frames[targetIndex];
-  for (let offset = 1; offset < frames.length; offset++) {
+  totalFrames: number,
+): {index: number; frame: LoadedFrame} | null {
+  const exact = decodedMap.get(targetIndex);
+  if (exact) return {index: targetIndex, frame: exact};
+  const exactFallback = fallbackFrames[targetIndex];
+  if (exactFallback) return {index: targetIndex, frame: exactFallback};
+
+  for (let offset = 1; offset < totalFrames; offset++) {
     const prev = targetIndex - offset;
-    if (prev >= 0 && frames[prev]) return frames[prev];
+    if (prev >= 0) {
+      const f = decodedMap.get(prev) ?? fallbackFrames[prev];
+      if (f) return {index: prev, frame: f};
+    }
     const next = targetIndex + offset;
-    if (next < frames.length && frames[next]) return frames[next];
+    if (next < totalFrames) {
+      const f = decodedMap.get(next) ?? fallbackFrames[next];
+      if (f) return {index: next, frame: f};
+    }
   }
   return null;
 }
@@ -166,33 +185,163 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
     const packTag = lowBandwidth ? 'mob' : 'hd';
     const framePaths = lowBandwidth ? FRAME_PATHS_MOBILE : FRAME_PATHS_HD;
     const totalFrames = framePaths.length;
-    const loadedFrames: Array<LoadedFrame | null> = new Array(totalFrames).fill(null);
+    // Store compact compressed Blobs in RAM (~8MB HD / ~5MB mobile total)
+    // and decode only a bounded sliding window of GPU ImageBitmaps around the viewport (zero 1GB VRAM thrashing!)
+    const frameBlobs: Array<Blob | null> = new Array(totalFrames).fill(null);
+    const fallbackImages: Array<HTMLImageElement | null> = new Array(totalFrames).fill(null);
+    const decodedBitmaps = new Map<number, ImageBitmap>();
+    const decodingSet = new Set<number>();
+
+    const isMobileScreen = window.innerWidth < 768;
+    const maxDecodedBitmaps = lowBandwidth ? 18 : isMobileScreen ? 24 : 36;
+    const maxDecodeConcurrency = lowBandwidth ? 2 : 3;
 
     const abortController = new AbortController();
     let disposed = false;
     let currentProgress = 0;
     let targetProgress = 0;
+    let prevTargetProgress = 0;
+    let scrollDirection = 1;
+    let scrollableHeight = 1;
     let lastDrawnIndex = -1;
     let lastDrawnProgress = -1;
     let lastDrawnFrame: LoadedFrame | null = null;
+    let lastDrawnHighQuality = false;
     let lastTimestamp = performance.now();
     let rafId: number | null = null;
     let idleWarmTimer: number | null = null;
-    let idleWarmHandle: number | null = null;
     let needsRender = true;
     let activeTargetIndex = 0;
+    let decodePumpRunning = false;
 
     const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     reducedMotionRef.current = reducedMotionQuery.matches;
 
-    const getWalkthroughProgress = () => {
-      const rect = walkthrough.getBoundingClientRect();
-      const scrollable = Math.max(1, walkthrough.offsetHeight - window.innerHeight);
-      const scrolledInside = Math.min(Math.max(-rect.top, 0), scrollable);
-      return Math.min(Math.max(scrolledInside / scrollable, 0), 1);
+    const measureScrollableHeight = () => {
+      scrollableHeight = Math.max(1, walkthrough.offsetHeight - window.innerHeight);
     };
 
-    const renderFrame = (progress: number, force = false) => {
+    const getWalkthroughProgress = () => {
+      const rect = walkthrough.getBoundingClientRect();
+      const scrolledInside = Math.min(Math.max(-rect.top, 0), scrollableHeight);
+      return Math.min(Math.max(scrolledInside / scrollableHeight, 0), 1);
+    };
+
+    const evictDistantBitmaps = () => {
+      while (decodedBitmaps.size > maxDecodedBitmaps) {
+        let farthestIdx = -1;
+        let farthestDist = -1;
+        for (const idx of decodedBitmaps.keys()) {
+          if (idx === lastDrawnIndex || idx === activeTargetIndex) continue;
+          const dist = Math.abs(idx - activeTargetIndex);
+          if (dist > farthestDist) {
+            farthestDist = dist;
+            farthestIdx = idx;
+          }
+        }
+        if (farthestIdx === -1) break;
+        const bitmap = decodedBitmaps.get(farthestIdx);
+        decodedBitmaps.delete(farthestIdx);
+        bitmap?.close();
+      }
+    };
+
+    const pickNextDecodeIndex = (): number => {
+      const ahead = isMobileScreen ? 14 : 22;
+      const behind = isMobileScreen ? 7 : 10;
+
+      // 1. Always prioritize exact target frame first
+      if (
+        frameBlobs[activeTargetIndex] &&
+        !decodedBitmaps.has(activeTargetIndex) &&
+        !decodingSet.has(activeTargetIndex)
+      ) {
+        return activeTargetIndex;
+      }
+
+      // 2. Prioritize lookahead frames in active scroll direction
+      for (let step = 1; step <= ahead; step++) {
+        const idx = activeTargetIndex + step * scrollDirection;
+        if (
+          idx >= 0 &&
+          idx < totalFrames &&
+          frameBlobs[idx] &&
+          !decodedBitmaps.has(idx) &&
+          !decodingSet.has(idx)
+        ) {
+          return idx;
+        }
+      }
+
+      // 3. Keep frames just behind scroll position hot for instant reverse scrolling
+      for (let step = 1; step <= behind; step++) {
+        const idx = activeTargetIndex - step * scrollDirection;
+        if (
+          idx >= 0 &&
+          idx < totalFrames &&
+          frameBlobs[idx] &&
+          !decodedBitmaps.has(idx) &&
+          !decodingSet.has(idx)
+        ) {
+          return idx;
+        }
+      }
+
+      return -1;
+    };
+
+    const pumpDecodeWindow = () => {
+      if (disposed || decodePumpRunning || typeof createImageBitmap !== 'function') return;
+      decodePumpRunning = true;
+
+      const run = () => {
+        if (disposed) {
+          decodePumpRunning = false;
+          return;
+        }
+        while (decodingSet.size < maxDecodeConcurrency) {
+          const nextIdx = pickNextDecodeIndex();
+          if (nextIdx === -1) {
+            decodePumpRunning = false;
+            return;
+          }
+          const blob = frameBlobs[nextIdx];
+          if (!blob) continue;
+
+          decodingSet.add(nextIdx);
+          createImageBitmap(blob)
+            .then((bitmap) => {
+              decodingSet.delete(nextIdx);
+              if (disposed) {
+                bitmap.close();
+                return;
+              }
+              const old = decodedBitmaps.get(nextIdx);
+              if (old) old.close();
+              decodedBitmaps.set(nextIdx, bitmap);
+              evictDistantBitmaps();
+
+              if (
+                lastDrawnFrame === null ||
+                Math.abs(nextIdx - activeTargetIndex) < Math.abs(lastDrawnIndex - activeTargetIndex) ||
+                nextIdx === activeTargetIndex
+              ) {
+                needsRender = true;
+                scheduleTick();
+              }
+              run();
+            })
+            .catch(() => {
+              decodingSet.delete(nextIdx);
+              run();
+            });
+        }
+      };
+
+      run();
+    };
+
+    const renderFrame = (progress: number, force = false, isSettled = true) => {
       const clamped = Math.min(Math.max(progress, 0), 1);
       if (progressBarRef.current) {
         progressBarRef.current.style.transform = `scaleX(${clamped})`;
@@ -200,17 +349,22 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
 
       const exactIndex = progressToFrameIndex(clamped, totalFrames);
       const frameIndex = Math.round(exactIndex);
-      const frame = findNearestFrame(loadedFrames, frameIndex);
-      if (!frame) return;
-      if (!force && frame === lastDrawnFrame && Math.abs(clamped - lastDrawnProgress) < 0.0004) {
+      const match = findNearestDecodedIndex(decodedBitmaps, fallbackImages, frameIndex, totalFrames);
+      if (!match) return;
+
+      const isPortrait = canvas.height > canvas.width;
+      const panChanged = isPortrait && Math.abs(clamped - lastDrawnProgress) >= 0.002;
+      const qualityUpgradeNeeded = isSettled && !lastDrawnHighQuality;
+      if (!force && match.frame === lastDrawnFrame && !panChanged && !qualityUpgradeNeeded) {
         return;
       }
 
       const wasFirstDraw = lastDrawnFrame === null;
-      lastDrawnIndex = frameIndex;
+      lastDrawnIndex = match.index;
       lastDrawnProgress = clamped;
-      lastDrawnFrame = frame;
-      drawStageFrame(ctx, frame, canvas.width, canvas.height, clamped);
+      lastDrawnFrame = match.frame;
+      lastDrawnHighQuality = isSettled;
+      drawStageFrame(ctx, match.frame, canvas.width, canvas.height, clamped, isSettled);
       if (wasFirstDraw) {
         setCanvasReady(true);
       }
@@ -224,24 +378,25 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
       lastTimestamp = now;
 
       const diff = targetProgress - currentProgress;
-      if (reducedMotionRef.current || Math.abs(diff) < 0.0001) {
-        if (currentProgress !== targetProgress) {
+      const isSettled = reducedMotionRef.current || Math.abs(diff) < 0.0008;
+      if (isSettled) {
+        if (currentProgress !== targetProgress || !lastDrawnHighQuality) {
           currentProgress = targetProgress;
           needsRender = true;
         }
       } else {
-        const rate = window.innerWidth < 768 ? 10 : 13;
+        const rate = isMobileScreen ? 18 : 22;
         const damping = 1 - Math.exp(-rate * dt);
         currentProgress += diff * damping;
         needsRender = true;
       }
 
       if (needsRender) {
-        renderFrame(currentProgress, false);
+        renderFrame(currentProgress, false, isSettled);
         needsRender = false;
       }
 
-      if (!reducedMotionRef.current && Math.abs(targetProgress - currentProgress) >= 0.0001) {
+      if (!isSettled) {
         rafId = requestAnimationFrame(tick);
       }
     };
@@ -253,32 +408,48 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
     };
 
     const updateTargetFromScroll = () => {
+      prevTargetProgress = targetProgress;
       targetProgress = getWalkthroughProgress();
+      if (targetProgress > prevTargetProgress + 0.0001) {
+        scrollDirection = 1;
+      } else if (targetProgress < prevTargetProgress - 0.0001) {
+        scrollDirection = -1;
+      }
       activeTargetIndex = Math.round(progressToFrameIndex(targetProgress, totalFrames));
       if (reducedMotionRef.current) {
         currentProgress = targetProgress;
         needsRender = true;
       }
+      pumpDecodeWindow();
       scheduleTick();
     };
 
     const resizeCanvas = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      measureScrollableHeight();
+      const rawDpr = window.devicePixelRatio || 1;
       const width = window.innerWidth;
       const height = window.innerHeight;
+      let dpr = Math.min(rawDpr, 1.5);
+      // Cap total canvas rasterized pixels to <= 1.85M for silky 60fps compositing on all devices
+      const maxPixels = 1_850_000;
+      if (width * height * dpr * dpr > maxPixels) {
+        dpr = Math.max(1, Math.sqrt(maxPixels / Math.max(1, width * height)));
+      }
       const pixelWidth = Math.max(1, Math.round(width * dpr));
       const pixelHeight = Math.max(1, Math.round(height * dpr));
 
       if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
         canvas.width = pixelWidth;
         canvas.height = pixelHeight;
-        // Resizing clears canvas buffer; immediately redraw last visible frame cleanly
-        const frame = findNearestFrame(
-          loadedFrames,
+        const match = findNearestDecodedIndex(
+          decodedBitmaps,
+          fallbackImages,
           lastDrawnIndex >= 0 ? lastDrawnIndex : activeTargetIndex,
+          totalFrames,
         );
-        if (frame) {
-          drawStageFrame(ctx, frame, canvas.width, canvas.height, currentProgress);
+        if (match) {
+          lastDrawnHighQuality = true;
+          drawStageFrame(ctx, match.frame, canvas.width, canvas.height, currentProgress, true);
         }
       }
 
@@ -286,44 +457,16 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
       updateTargetFromScroll();
     };
 
-    const storeDecodedFrame = (index: number, frame: LoadedFrame) => {
-      if (disposed || index < 0 || index >= totalFrames) {
-        if ('close' in frame) frame.close();
-        return;
-      }
-      if (loadedFrames[index]) {
-        if ('close' in frame) frame.close();
-        return;
-      }
-      loadedFrames[index] = frame;
-      if (lastDrawnFrame === null || Math.abs(index - activeTargetIndex) <= 32) {
-        needsRender = true;
-        scheduleTick();
-      }
-    };
-
-    const decodeWebpBlob = async (bytes: Uint8Array): Promise<LoadedFrame> => {
-      const blob = new Blob([bytes.slice()], {type: 'image/webp'});
-      if (typeof createImageBitmap === 'function') {
-        return createImageBitmap(blob);
-      }
-      const objectUrl = URL.createObjectURL(blob);
-      try {
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = objectUrl;
-        await new Promise<void>((resolve, reject) => {
-          img.onload = () => resolve();
-          img.onerror = () => reject(new Error('Blob image decode failed'));
-        });
-        return img;
-      } finally {
-        URL.revokeObjectURL(objectUrl);
+    const storeFrameBlob = (index: number, bytes: Uint8Array) => {
+      if (disposed || index < 0 || index >= totalFrames || frameBlobs[index]) return;
+      frameBlobs[index] = new Blob([bytes.slice()], {type: 'image/webp'});
+      if (lastDrawnFrame === null || Math.abs(index - activeTargetIndex) <= 24) {
+        pumpDecodeWindow();
       }
     };
 
     const loadFrameFallback = async (index: number, highPriority = false) => {
-      if (loadedFrames[index] || disposed) return;
+      if (decodedBitmaps.has(index) || fallbackImages[index] || disposed) return;
 
       const img = new Image();
       img.decoding = 'async';
@@ -341,7 +484,12 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
         img.onerror = () => reject(new Error(`Failed to load frame ${index}`));
       });
 
-      storeDecodedFrame(index, img);
+      if (disposed) return;
+      fallbackImages[index] = img;
+      if (lastDrawnFrame === null || index === activeTargetIndex) {
+        needsRender = true;
+        scheduleTick();
+      }
     };
 
     const streamPack = async (
@@ -371,22 +519,6 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
       }
 
       const maxFrameBytes = 4 * 1024 * 1024;
-      const inFlightDecodes: Set<Promise<void>> = new Set();
-
-      const scheduleFrameDecode = (frameIdx: number, rawSlice: Uint8Array) => {
-        const task = decodeWebpBlob(rawSlice)
-          .then((decoded) => {
-            storeDecodedFrame(frameIdx, decoded);
-          })
-          .catch(() => {
-            // Missing frame will be caught by fallback verification pass
-          })
-          .finally(() => {
-            inFlightDecodes.delete(task);
-          });
-        inFlightDecodes.add(task);
-      };
-
       const reader = response.body?.getReader();
       if (!reader) {
         const buf = new Uint8Array(await response.arrayBuffer());
@@ -400,15 +532,9 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
             throw new Error(`Corrupt frame pack header in ${url}`);
           }
           if (pos + byteLen > buf.byteLength) break;
-          if (!loadedFrames[frameIdx]) {
-            scheduleFrameDecode(frameIdx, buf.subarray(pos, pos + byteLen));
-          }
+          storeFrameBlob(frameIdx, buf.subarray(pos, pos + byteLen));
           pos += byteLen;
-          if (inFlightDecodes.size >= 8) {
-            await Promise.race(inFlightDecodes);
-          }
         }
-        await Promise.all(inFlightDecodes);
         return;
       }
 
@@ -453,27 +579,18 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
 
             const payloadStart = start + 8;
             const payloadEnd = payloadStart + byteLen;
-            if (!loadedFrames[frameIdx]) {
-              scheduleFrameDecode(frameIdx, buffer.subarray(payloadStart, payloadEnd));
-            }
+            storeFrameBlob(frameIdx, buffer.subarray(payloadStart, payloadEnd));
             start = payloadEnd;
-
-            if (inFlightDecodes.size >= 8) {
-              await Promise.race(inFlightDecodes);
-            }
           }
         }
         if (done) break;
       }
-
-      await Promise.all(inFlightDecodes);
     };
 
     const warmSectionImages = () => {
       if (disposed || lowBandwidth) return;
-      // Warm and asynchronously decode below-the-fold showcase images in controlled batches
       let cursor = 0;
-      const workers = Array.from({length: 4}, async () => {
+      const workers = Array.from({length: 2}, async () => {
         while (!disposed && cursor < PREFETCH_ASSET_URLS.length) {
           const url = PREFETCH_ASSET_URLS[cursor++];
           const img = new Image();
@@ -498,7 +615,7 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
 
     const scheduleIdleWarm = () => {
       if (disposed || lowBandwidth) return;
-      idleWarmTimer = window.setTimeout(warmSectionImages, 40);
+      idleWarmTimer = window.setTimeout(warmSectionImages, 400);
     };
 
     const preloadAllFrames = async () => {
@@ -506,7 +623,6 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
       const sparseUrl = `/assets/packs/${packTag}-sparse.pak`;
       const fillUrl = `/assets/packs/${packTag}-fill.pak`;
 
-      // Consume HTML-head early fetch streams if available (only once because Response streams are single-use)
       const winPrefetch = window as Window & {
         __SUTHAR_PACK_PREFETCH__?: {
           tag?: string;
@@ -525,44 +641,29 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
         delete winPrefetch.__SUTHAR_PACK_PREFETCH__;
       }
 
-      // Paint Frame 0 immediately from <link rel="preload"> while early-fetched binary packs stream
+      // Paint Frame 0 immediately while compressed binary packs stream into ~8MB RAM
       const frame0Task = loadFrameFallback(0, true).catch(() => undefined);
+      const openTask = streamPack(openUrl, 'high', earlyOpenPromise).catch(() => undefined);
+      const sparseTask = streamPack(sparseUrl, 'high', earlySparsePromise).catch(() => undefined);
 
-      // Stream opening sequence (0..27) + sparse full-tour keyframes (28..217) immediately
-      await Promise.allSettled([
-        frame0Task,
-        streamPack(openUrl, 'high', earlyOpenPromise).catch(() => undefined),
-        streamPack(sparseUrl, 'high', earlySparsePromise).catch(() => undefined),
-      ]);
+      await openTask;
       if (disposed) return;
 
-      // Once the entire 0->217 walkthrough is smoothly scrubbable, pre-decode all section images immediately
+      const earlyFillPromise = fetch(fillUrl, {
+        signal: abortController.signal,
+        priority: 'auto',
+      } as RequestInit & {priority?: string});
+      earlyFillPromise.catch(() => {});
+
+      await Promise.allSettled([frame0Task, sparseTask]);
+      if (disposed) return;
+
+      // Stream remaining frames as lightweight compressed Blobs (zero decode stutter!)
+      await streamPack(fillUrl, 'low', earlyFillPromise).catch(() => undefined);
+      if (disposed) return;
+
+      pumpDecodeWindow();
       scheduleIdleWarm();
-
-      // Stream remaining 138 intermediate frames so scrubbing hits exact per-frame precision
-      await streamPack(fillUrl, 'low').catch(() => undefined);
-      if (disposed) return;
-
-      // Safety fallback: recover any individually missing frames cleanly
-      const missing: number[] = [];
-      for (let i = 0; i < totalFrames; i++) {
-        if (!loadedFrames[i]) missing.push(i);
-      }
-      if (missing.length > 0) {
-        missing.sort((a, b) => Math.abs(a - activeTargetIndex) - Math.abs(b - activeTargetIndex));
-        let cursor = 0;
-        const workers = Array.from({length: lowBandwidth ? 3 : 6}, async () => {
-          while (!disposed && cursor < missing.length) {
-            const idx = missing[cursor++];
-            try {
-              await loadFrameFallback(idx);
-            } catch {
-              // Ignore failed frame safely
-            }
-          }
-        });
-        await Promise.all(workers);
-      }
     };
 
     const handleMotionChange = (event: MediaQueryListEvent) => {
@@ -577,17 +678,20 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
     resizeCanvas();
     currentProgress = getWalkthroughProgress();
     targetProgress = currentProgress;
+    prevTargetProgress = currentProgress;
     activeTargetIndex = Math.round(progressToFrameIndex(currentProgress, totalFrames));
     void preloadAllFrames();
 
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(updateTargetFromScroll);
+      resizeObserver = new ResizeObserver(() => {
+        measureScrollableHeight();
+        updateTargetFromScroll();
+      });
       resizeObserver.observe(walkthrough);
     }
 
     window.addEventListener('scroll', updateTargetFromScroll, {passive: true});
-    document.addEventListener('scroll', updateTargetFromScroll, {passive: true});
     window.addEventListener('resize', resizeCanvas, {passive: true});
     window.visualViewport?.addEventListener('resize', resizeCanvas, {passive: true});
     reducedMotionQuery.addEventListener('change', handleMotionChange);
@@ -597,20 +701,14 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
       abortController.abort();
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (idleWarmTimer !== null) window.clearTimeout(idleWarmTimer);
-      const win = window as Window & {cancelIdleCallback?: (id: number) => void};
-      if (idleWarmHandle !== null && typeof win.cancelIdleCallback === 'function') {
-        win.cancelIdleCallback(idleWarmHandle);
+      for (const bitmap of decodedBitmaps.values()) {
+        bitmap.close();
       }
-      for (let i = 0; i < loadedFrames.length; i++) {
-        const frame = loadedFrames[i];
-        if (frame && 'close' in frame) {
-          frame.close();
-        }
-        loadedFrames[i] = null;
-      }
+      decodedBitmaps.clear();
+      frameBlobs.fill(null);
+      fallbackImages.fill(null);
       resizeObserver?.disconnect();
       window.removeEventListener('scroll', updateTargetFromScroll);
-      document.removeEventListener('scroll', updateTargetFromScroll);
       window.removeEventListener('resize', resizeCanvas);
       window.visualViewport?.removeEventListener('resize', resizeCanvas);
       reducedMotionQuery.removeEventListener('change', handleMotionChange);
@@ -620,7 +718,7 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
   return (
     <div ref={walkthroughRef} className="relative w-full">
       {/* Sticky Full-Viewport 3D House Stage */}
-      <div className="sticky top-0 z-0 h-dvh w-full overflow-hidden bg-[#0b0907]">
+      <div className="sticky top-0 z-0 h-dvh w-full overflow-hidden bg-[#0b0907] isolate [contain:layout_paint]">
         {!canvasReady ? (
           <img
             src={initialFrameSrc}
@@ -633,7 +731,7 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
         <canvas
           ref={canvasRef}
           aria-label="Scroll-driven architectural house walkthrough"
-          className="pointer-events-none block h-full w-full"
+          className="pointer-events-none block h-full w-full transform-gpu will-change-transform"
         />
 
         {/* Feather-soft contrast scrim keeping left text readable while leaving right-hand wardrobe bright & clear */}
@@ -738,7 +836,7 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
               The Studio
             </p>
             <h2 className="mt-2 font-display text-2xl leading-[1.08] font-medium tracking-[-0.035em] text-[#FAF6EE] text-balance sm:text-4xl">
-              Ancestral joinery in modern proportion.
+              Thoughtful craftsmanship shaped for modern living.
             </h2>
             <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs font-medium text-[#FAF6EE] sm:mt-6 sm:gap-x-4 sm:text-sm">
               {STUDIO_PILLARS.map((pillar, index) => (
@@ -765,7 +863,7 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
               Signature Residence · 7,500 sq. ft.
             </p>
             <h2 className="mt-2 font-display text-2xl leading-[1.08] font-medium tracking-[-0.035em] text-[#FAF6EE] text-balance sm:text-4xl">
-              Bookmatched marble, fluted walnut, sunlit glass.
+              Timeless decor, luxury that stays memorable.
             </h2>
           </div>
 
@@ -846,11 +944,15 @@ export default function App() {
     setConsultOpen(true);
   }, []);
 
+  const closeConsultation = useCallback(() => {
+    setConsultOpen(false);
+  }, []);
+
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen w-full overflow-x-clip bg-[#0b0907] text-[#FAF6EE]">
       {/* Fixed 3-Zone Top Navigation Bar with Strictly 2 Primary Headers */}
-      <header className="text-legible fixed inset-x-0 top-0 z-40 border-b border-white/10 bg-[#0b0907]/70 backdrop-blur-md">
+      <header className="text-legible fixed inset-x-0 top-0 z-40 border-b border-white/10 bg-[#0b0907]/90">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-4 px-4 sm:h-16 sm:gap-8 sm:px-8">
           <a
             href="#home"
@@ -858,9 +960,14 @@ export default function App() {
               e.preventDefault();
               navigateToPage('home');
             }}
-            className="font-display text-sm font-semibold tracking-[-0.03em] text-[#FAF6EE] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#E8CFA4] sm:text-lg"
+            className="inline-flex items-center gap-2.5 font-display text-sm font-semibold tracking-[-0.03em] text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#E8CFA4] sm:text-lg"
           >
-            Suthar&apos;s Interior
+            <img
+              src="/assets/opt/header-logo.webp"
+              alt="Suthar's Interior logo"
+              className="h-8 w-auto shrink-0 rounded-[2px] sm:h-9"
+            />
+            <span>Suthar&apos;s Interior</span>
           </a>
 
           <nav
@@ -1288,7 +1395,7 @@ export default function App() {
         isOpen={consultOpen}
         initialService={consultService}
         services={OFFERING_TITLES}
-        onClose={() => setConsultOpen(false)}
+        onClose={closeConsultation}
       />
 
       <LegalModal docType={legalDoc} onClose={() => setLegalDoc(null)} />

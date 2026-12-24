@@ -61,24 +61,29 @@ function GoogleRedPinSvg({isActive}: {isActive: boolean}) {
   );
 }
 
-function StudioHubPinSvg({isActive}: {isActive: boolean}) {
+function StudioHubPinSvg({isActive, isStudio}: {isActive: boolean; isStudio: boolean}) {
+  if (!isStudio) {
+    return <GoogleRedPinSvg isActive={isActive} />;
+  }
+
   return (
     <svg
       viewBox="0 0 28 38"
       className={`block transition-transform duration-200 ${
         isActive
-          ? 'h-9 w-7 drop-shadow-[0_6px_16px_rgba(232,207,164,0.85)] sm:h-10 sm:w-[30px]'
-          : 'h-7 w-[22px] drop-shadow-[0_4px_10px_rgba(0,0,0,0.85)] group-hover/pin:scale-115 sm:h-8 sm:w-6'
+          ? 'h-10 w-[30px] drop-shadow-[0_6px_18px_rgba(242,201,76,0.9)] sm:h-11 sm:w-8'
+          : 'h-8 w-6 drop-shadow-[0_4px_12px_rgba(212,167,62,0.7)] group-hover/pin:scale-115 sm:h-9 sm:w-[27px]'
       }`}
       aria-hidden="true"
     >
       <path
         d="M14 1.2C6.95 1.2 1.2 6.84 1.2 13.78c0 8.4 10.52 20.19 12.06 21.88a1.01 1.01 0 0 0 1.48 0C16.28 33.97 26.8 22.18 26.8 13.78 26.8 6.84 21.05 1.2 14 1.2Z"
-        fill={isActive ? '#FAF6EE' : '#E8CFA4'}
-        stroke="#0A0908"
-        strokeWidth="1.5"
+        fill={isActive ? '#F7D774' : '#E2B44F'}
+        stroke={isActive ? '#FAF6EE' : '#5E4208'}
+        strokeWidth={isActive ? '1.8' : '1.3'}
       />
-      <rect x="10.2" y="10" width="7.6" height="7.6" fill="#120E0A" />
+      <circle cx="14" cy="13.5" r="4.8" fill="#5E4208" />
+      <circle cx="14" cy="13.5" r="2.2" fill="#FAF6EE" />
     </svg>
   );
 }
@@ -123,14 +128,6 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
   );
 
   const activeIndex = SABARMATI_S_PINS.findIndex((p) => p.id === activePin.id);
-
-  const visibleCount = useMemo(
-    () =>
-      bankFilter === 'all'
-        ? SABARMATI_S_PINS.length
-        : SABARMATI_S_PINS.filter((p) => p.bank === bankFilter).length,
-    [bankFilter],
-  );
 
   const westCount = useMemo(
     () => SABARMATI_S_PINS.filter((p) => p.bank === 'west').length,
@@ -674,8 +671,8 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                   );
                 })}
 
-                {/* Office Studio (Shaligram Prime, South Bopal) & Modular Factory (Goraj) Pins */}
-                {STUDIO_HUB_LOCATIONS.map((hub) => {
+                {/* Golden Office Studio Pin (Shaligram Prime, South Bopal) — Factory shown in real Google Maps */}
+                {STUDIO_HUB_LOCATIONS.filter((hub) => hub.id === 'studio').map((hub) => {
                   const isActive = selectedHubId === hub.id;
                   return (
                     <button
@@ -698,7 +695,7 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                       ) : (
                         <span className="suthar-pin-micro">{hub.badge}</span>
                       )}
-                      <StudioHubPinSvg isActive={isActive} />
+                      <StudioHubPinSvg isActive={isActive} isStudio={hub.id === 'studio'} />
                     </button>
                   );
                 })}
@@ -863,47 +860,6 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
               </div>
             </div>
           </div>
-
-          {/* Unboxed Linear S-Route Index Scrubber */}
-          <div className="mt-12 border-t border-white/12 pt-5">
-            <div className="mb-3 flex items-center justify-between gap-4">
-              <p className="font-mono text-[11px] tracking-[0.12em] text-[#A89F94] uppercase">
-                Sabarmati S-Pins Directory · Click Any Locality
-              </p>
-              <span className="font-mono text-[11px] text-[#E8CFA4] tabular-nums">
-                {visibleCount} Client Pins + Studio &amp; Factory
-              </span>
-            </div>
-
-            <div className="flex items-center gap-6 overflow-x-auto pb-2">
-              {SABARMATI_S_PINS.map((pin) => {
-                const isSelected = !selectedHubId && pin.id === activePin.id;
-                const matchesFilter = bankFilter === 'all' || pin.bank === bankFilter;
-                return (
-                  <button
-                    key={pin.id}
-                    type="button"
-                    onClick={() => selectPin(pin)}
-                    className={`group flex shrink-0 flex-col items-start border-b-2 pb-2 text-left transition-all ${
-                      isSelected
-                        ? 'border-[#E8CFA4] opacity-100'
-                        : matchesFilter
-                          ? 'border-transparent opacity-70 hover:border-white/30 hover:opacity-100'
-                          : 'border-transparent opacity-25 hover:opacity-65'
-                    }`}
-                  >
-                    <span className="font-mono text-[10px] tabular-nums">
-                      <span className="text-[#EA4335]">{pin.orderNumber}</span>{' '}
-                      <span className="text-[#A89F94]">· {pin.bank === 'west' ? 'W' : 'E'}</span>
-                    </span>
-                    <span className="mt-0.5 text-xs font-medium text-[#FAF6EE] whitespace-nowrap">
-                      {pin.area.split('·')[0].trim()}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
         </div>
       </section>
 
@@ -1024,7 +980,7 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                   );
                 })}
 
-                {STUDIO_HUB_LOCATIONS.map((hub) => {
+                {STUDIO_HUB_LOCATIONS.filter((hub) => hub.id === 'studio').map((hub) => {
                   const isActive = selectedHubId === hub.id;
                   return (
                     <button
@@ -1044,7 +1000,7 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                       ) : (
                         <span className="suthar-pin-micro">{hub.badge}</span>
                       )}
-                      <StudioHubPinSvg isActive={isActive} />
+                      <StudioHubPinSvg isActive={isActive} isStudio={hub.id === 'studio'} />
                     </button>
                   );
                 })}

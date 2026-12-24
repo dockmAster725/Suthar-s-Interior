@@ -1,10 +1,16 @@
 @import "tailwindcss";
 
+/* Previous font stack (saved for easy revert):
+ * --font-display: "Bricolage Grotesque", system-ui, -apple-system, sans-serif;
+ * --font-sans: "Bricolage Grotesque", system-ui, -apple-system, sans-serif;
+ * --font-serif: "Cormorant Garamond", Georgia, serif;
+ * --font-mono: "Fragment Mono", ui-monospace, monospace;
+ */
 @theme {
-  --font-display: "Bricolage Grotesque", system-ui, -apple-system, sans-serif;
-  --font-sans: "Bricolage Grotesque", system-ui, -apple-system, sans-serif;
-  --font-serif: "Cormorant Garamond", Georgia, serif;
-  --font-mono: "Fragment Mono", ui-monospace, monospace;
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-serif: "Playfair Display", Georgia, serif;
+  --font-mono: "Space Mono", ui-monospace, monospace;
 }
 
 html {
@@ -50,7 +56,7 @@ body {
   color: #faf6ee;
   border: 1px solid rgba(232, 207, 164, 0.45);
   padding: 3px 8px;
-  font-family: "Fragment Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: 0.04em;
   white-space: nowrap;
@@ -65,7 +71,7 @@ body {
   transform: translateX(-50%);
   color: #f3dfc0;
   text-shadow: 0 1px 3px #0b0706, 0 0 6px #0b0706;
-  font-family: "Fragment Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 500;
   letter-spacing: 0.03em;

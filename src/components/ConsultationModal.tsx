@@ -1,4 +1,4 @@
-import {useEffect, useState, type FormEvent} from 'react';
+import {useEffect, useRef, useState, type FormEvent} from 'react';
 import {Check, Loader2, Mail, X} from 'lucide-react';
 import {STUDIO_CONTACT} from '../data/siteData';
 
@@ -10,12 +10,35 @@ interface ConsultationModalProps {
 }
 
 const WEB3FORMS_ENDPOINT = 'https://api.web3forms.com/submit';
+const DEFAULT_WEB3FORMS_ACCESS_KEY = '808dfd8c-e7c9-4c37-a48f-073858efb954';
 const WEB3FORMS_ACCESS_KEY =
-  import.meta.env.VITE_WEB3FORMS_ACCESS_KEY || '808dfd8c-e7c9-4c37-a48f-073858efb954';
+  (import.meta.env.VITE_WEB3FORMS_ACCESS_KEY || '').trim() || DEFAULT_WEB3FORMS_ACCESS_KEY;
 
 interface Web3FormsResponse {
   success?: boolean;
   message?: string;
+}
+
+function buildMailtoFallback(fields: {
+  name: string;
+  city: string;
+  phone: string;
+  email: string;
+  request: string;
+}): string {
+  const subject = `New Inquiry from ${fields.name || 'Website Visitor'}${
+    fields.city ? ` (${fields.city})` : ''
+  } — Suthar's Interior`;
+  const lines = [
+    `Name: ${fields.name}`,
+    `Phone: ${fields.phone}`,
+    ...(fields.email ? [`Email: ${fields.email}`] : []),
+    `Area / Locality: ${fields.city || 'Not specified'}`,
+    '',
+    'What I want:',
+    fields.request || 'General inquiry',
+  ];
+  return `mailto:${STUDIO_CONTACT.email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(lines.join('\n'))}`;
 }
 
 export function ConsultationModal({isOpen, initialService, onClose}: ConsultationModalProps) {
@@ -27,20 +50,29 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [showMailtoFallback, setShowMailtoFallback] = useState(false);
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!isOpen) return;
+    setName('');
+    setCity('');
+    setPhone('');
+    setEmail('');
     setRequest(initialService ? `${initialService} — ` : '');
     setError('');
     setSubmitting(false);
     setSubmitted(false);
+    setShowMailtoFallback(false);
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, initialService, onClose]);
+  }, [isOpen, initialService]);
 
   if (!isOpen) return null;
 
@@ -60,16 +92,13 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
       setError('Please enter a valid phone number.');
       return;
     }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setError('Please enter a valid email address.');
-      return;
-    }
-    if (!cleanRequest) {
-      setError('Please tell us what you want for your space.');
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Please enter a valid email address or leave it blank.');
       return;
     }
 
     setError('');
+    setShowMailtoFallback(false);
     setSubmitting(true);
 
     try {
@@ -80,36 +109,55 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
         `New Inquiry from ${cleanName}${cleanCity ? ` (${cleanCity})` : ''} — Suthar's Interior`,
       );
       formData.append('from_name', "Suthar's Interior Website");
-      formData.append('replyto', cleanEmail);
       formData.append('name', cleanName);
       formData.append('phone', cleanPhone);
-      formData.append('email', cleanEmail);
+      if (cleanEmail) {
+        formData.append('email', cleanEmail);
+      }
       formData.append('locality', cleanCity || 'Not specified');
-      formData.append('message', cleanRequest);
+      formData.append('message', cleanRequest || 'Inquiry submitted (no details entered).');
 
+      // Send raw FormData with NO custom headers so browser executes a simple CORS POST (no OPTIONS preflight)
       const response = await fetch(WEB3FORMS_ENDPOINT, {
         method: 'POST',
-        headers: {
-          Accept: 'application/json',
-        },
         body: formData,
       });
 
-      const data = (await response.json()) as Web3FormsResponse;
+      const rawText = await response.text();
+      let data: Web3FormsResponse | null = null;
+      try {
+        data = JSON.parse(rawText) as Web3FormsResponse;
+      } catch {
+        data = null;
+      }
 
-      if (!response.ok || !data.success) {
-        setError(data.message || 'Could not send your inquiry right now. Please try again.');
-        setSubmitting(false);
+      if (!response.ok || !data?.success) {
+        const apiMessage =
+          data?.message ||
+          `Submission failed (HTTP ${response.status}). Please verify your Web3Forms email is activated or use the email button below.`;
+        setError(apiMessage);
+        setShowMailtoFallback(true);
         return;
       }
 
       setSubmitted(true);
     } catch {
-      setError('Network issue while sending inquiry. Please try again.');
+      setError(
+        'Could not reach the inquiry server from this browser. Please check your connection or use the email button below.',
+      );
+      setShowMailtoFallback(true);
     } finally {
       setSubmitting(false);
     }
   };
+
+  const mailtoFallbackHref = buildMailtoFallback({
+    name: name.trim(),
+    city: city.trim(),
+    phone: phone.trim(),
+    email: email.trim(),
+    request: request.trim(),
+  });
 
   return (
     <div
@@ -120,13 +168,13 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
       onClick={onClose}
     >
       <div
-        className="relative w-full max-w-xl rounded-2xl border border-neutral-200 bg-[#FAF6EE] p-6 text-neutral-900 shadow-2xl sm:p-8"
+        className="relative max-h-[90dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-neutral-200 bg-[#FAF6EE] p-6 text-neutral-900 shadow-2xl sm:p-8"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
           <div>
             <p className="font-mono text-[11px] tracking-[0.14em] text-[#8E4B2A] uppercase">
-              Suthar&apos;s Interior · Western Ahmedabad
+              Suthar&apos;s Interior
             </p>
             <h2
               id="consultation-modal-title"
@@ -153,21 +201,21 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
                   <Check className="h-4 w-4" aria-hidden="true" />
                 </span>
                 <div>
-                  <p className="text-sm font-semibold text-neutral-950">
-                    Inquiry sent directly to our email
-                  </p>
-                  <p className="text-xs text-neutral-600">
-                    {STUDIO_CONTACT.email}
-                    {city.trim() ? ` · ${city.trim()}` : ''}
-                  </p>
+                  <p className="text-sm font-semibold text-neutral-950">Inquiry received</p>
+                  {city.trim() ? <p className="text-xs text-neutral-600">{city.trim()}</p> : null}
                 </div>
               </div>
 
               <p className="mt-3 text-sm leading-relaxed text-neutral-700">
-                Thank you, {name.trim()}. Your project requirements have been emailed to{' '}
-                <span className="font-medium">{STUDIO_CONTACT.email}</span>. Our team will reach
-                out via <span className="font-medium tabular-nums">{phone.trim()}</span> or{' '}
-                <span className="font-medium">{email.trim()}</span> shortly.
+                Thank you, {name.trim()}. We have received your inquiry and will get back to you
+                soon via <span className="font-medium tabular-nums">{phone.trim()}</span>
+                {email.trim() ? (
+                  <>
+                    {' '}
+                    or <span className="font-medium">{email.trim()}</span>
+                  </>
+                ) : null}
+                .
               </p>
             </div>
 
@@ -183,19 +231,19 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
           <form
             action={WEB3FORMS_ENDPOINT}
             method="POST"
+            noValidate
             onSubmit={handleSubmit}
             className="mt-6 space-y-4"
           >
             <input type="hidden" name="access_key" value={WEB3FORMS_ACCESS_KEY} />
             <p className="text-sm text-neutral-600">
-              Share your details and requirements—sent straight to{' '}
-              <span className="font-medium text-neutral-800">{STUDIO_CONTACT.email}</span>.
+              Share your details and requirements—and we will get back to you soon !
             </p>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="consult-name" className="block text-xs font-semibold text-neutral-800">
-                  Full Name
+                  Full Name <span className="text-[#8E4B2A]">*</span>
                 </label>
                 <input
                   id="consult-name"
@@ -232,7 +280,7 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
                   htmlFor="consult-phone"
                   className="block text-xs font-semibold text-neutral-800"
                 >
-                  Phone
+                  Phone <span className="text-[#8E4B2A]">*</span>
                 </label>
                 <input
                   id="consult-phone"
@@ -251,13 +299,12 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
                   htmlFor="consult-email"
                   className="block text-xs font-semibold text-neutral-800"
                 >
-                  Email
+                  Email <span className="font-normal text-neutral-500">(optional)</span>
                 </label>
                 <input
                   id="consult-email"
                   name="email"
                   type="email"
-                  required
                   autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -277,7 +324,6 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
               <textarea
                 id="consult-request"
                 name="message"
-                required
                 rows={3}
                 value={request}
                 onChange={(e) => setRequest(e.target.value)}
@@ -287,9 +333,18 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
             </div>
 
             {error ? (
-              <p className="text-xs font-semibold text-red-700" role="alert">
-                {error}
-              </p>
+              <div className="space-y-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5" role="alert">
+                <p className="text-xs font-semibold text-red-800">{error}</p>
+                {showMailtoFallback ? (
+                  <a
+                    href={mailtoFallbackHref}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#8E4B2A] underline underline-offset-2 hover:text-neutral-950"
+                  >
+                    <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Open pre-filled email</span>
+                  </a>
+                ) : null}
+              </div>
             ) : null}
 
             <div className="flex items-center justify-end gap-3 pt-2">
