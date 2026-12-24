@@ -11,7 +11,7 @@ interface ConsultationModalProps {
 
 const WEB3FORMS_ENDPOINT = 'https://api.web3forms.com/submit';
 const WEB3FORMS_ACCESS_KEY =
-  import.meta.env.VITE_WEB3FORMS_ACCESS_KEY || '9152f159-df8e-4316-a27b-9d642b2db1a8';
+  import.meta.env.VITE_WEB3FORMS_ACCESS_KEY || '808dfd8c-e7c9-4c37-a48f-073858efb954';
 
 interface Web3FormsResponse {
   success?: boolean;
@@ -180,7 +180,13 @@ export function ConsultationModal({isOpen, initialService, onClose}: Consultatio
             </button>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+          <form
+            action={WEB3FORMS_ENDPOINT}
+            method="POST"
+            onSubmit={handleSubmit}
+            className="mt-6 space-y-4"
+          >
+            <input type="hidden" name="access_key" value={WEB3FORMS_ACCESS_KEY} />
             <p className="text-sm text-neutral-600">
               Share your details and requirements—sent straight to{' '}
               <span className="font-medium text-neutral-800">{STUDIO_CONTACT.email}</span>.
