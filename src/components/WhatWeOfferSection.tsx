@@ -181,10 +181,10 @@ export function WhatWeOfferSection({onConsult}: WhatWeOfferSectionProps) {
                 frameRefs.current[idx] = el;
               }}
               data-offer-index={idx}
-              initial={{opacity: 0.25, y: 56, scale: 0.975}}
+              initial={{opacity: 0.9, y: 24, scale: 0.99}}
               whileInView={{opacity: 1, y: 0, scale: 1}}
-              viewport={{once: true, amount: 0.14}}
-              transition={{duration: 0.65, ease: [0.16, 1, 0.3, 1]}}
+              viewport={{once: true, amount: 0.1}}
+              transition={{duration: 0.4, ease: [0.16, 1, 0.3, 1]}}
               className="group flex flex-col"
             >
               {/* Tall Edge-to-Edge Portrait-Friendly Frame on Phone, Generous Architectural Plate on Desktop */}
@@ -192,7 +192,7 @@ export function WhatWeOfferSection({onConsult}: WhatWeOfferSectionProps) {
                 <img
                   src={item.image}
                   alt={item.imageAlt}
-                  loading="lazy"
+                  loading={idx < 2 ? 'eager' : 'lazy'}
                   decoding="async"
                   referrerPolicy="no-referrer"
                   className="block h-full w-full object-cover object-center transition-transform duration-700 ease-out group-hover:scale-[1.03]"

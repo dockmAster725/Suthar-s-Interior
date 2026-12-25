@@ -70,7 +70,7 @@ export function ModularTeaserSection({onOpenModularPage}: ModularTeaserSectionPr
             <img
               src="/assets/modular/slide-1-kitchen.webp"
               alt="Sunlit modular oak kitchen island with calibrated edge-banded cabinetry"
-              loading="lazy"
+              loading="eager"
               decoding="async"
               className="block h-[390px] w-full object-cover object-center sm:h-[460px] lg:h-[540px]"
             />
@@ -147,6 +147,7 @@ export function ModularTeaserSection({onOpenModularPage}: ModularTeaserSectionPr
                   <img
                     src="/assets/modular/slide-2-carpenter-cut.webp"
                     alt="Exposed manual carpenter cut showing raw unfinished ply seam"
+                    decoding="async"
                     className="absolute inset-0 h-full w-full object-cover object-center"
                   />
                   <div
@@ -156,6 +157,7 @@ export function ModularTeaserSection({onOpenModularPage}: ModularTeaserSectionPr
                     <img
                       src="/assets/modular/slide-2-edge-banded.webp"
                       alt="Machine-sealed edge-banded plywood with rounded corner radius"
+                      decoding="async"
                       className="h-full w-full object-cover object-center"
                     />
                   </div>

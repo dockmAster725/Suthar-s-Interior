@@ -1,4 +1,4 @@
-const CACHE_NAME = 'suthar-assets-v6';
+const CACHE_NAME = 'suthar-assets-v11';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());
@@ -18,9 +18,14 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const {request} = event;
   if (request.method !== 'GET') return;
+  if (request.headers.has('range')) return;
 
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin || !url.pathname.startsWith('/assets/')) {
+  if (
+    url.origin !== self.location.origin ||
+    !url.pathname.startsWith('/assets/') ||
+    url.pathname.endsWith('.mp4')
+  ) {
     return;
   }
 

@@ -671,9 +671,10 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                   );
                 })}
 
-                {/* Golden Office Studio Pin (Shaligram Prime, South Bopal) — Factory shown in real Google Maps */}
-                {STUDIO_HUB_LOCATIONS.filter((hub) => hub.id === 'studio').map((hub) => {
+                {/* Golden Office Studio Pin (South Bopal) + Red Modular Factory Pin (Goraj edge) */}
+                {STUDIO_HUB_LOCATIONS.map((hub) => {
                   const isActive = selectedHubId === hub.id;
+                  const isFactory = hub.id === 'factory';
                   return (
                     <button
                       key={hub.id}
@@ -691,9 +692,21 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                       className="group/pin absolute -translate-x-1/2 -translate-y-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E8CFA4]"
                     >
                       {isActive ? (
-                        <span className="suthar-pin-callout">{hub.badge}</span>
+                        <span
+                          className={`suthar-pin-callout ${
+                            isFactory ? '!left-2 !translate-x-0' : ''
+                          }`}
+                        >
+                          {hub.title}
+                        </span>
                       ) : (
-                        <span className="suthar-pin-micro">{hub.badge}</span>
+                        <span
+                          className={`suthar-pin-micro ${
+                            isFactory ? '!left-2 !translate-x-0' : ''
+                          }`}
+                        >
+                          {isFactory ? "Suthar's Modular Factory" : hub.badge}
+                        </span>
                       )}
                       <StudioHubPinSvg isActive={isActive} isStudio={hub.id === 'studio'} />
                     </button>
@@ -980,8 +993,9 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                   );
                 })}
 
-                {STUDIO_HUB_LOCATIONS.filter((hub) => hub.id === 'studio').map((hub) => {
+                {STUDIO_HUB_LOCATIONS.map((hub) => {
                   const isActive = selectedHubId === hub.id;
+                  const isFactory = hub.id === 'factory';
                   return (
                     <button
                       key={hub.id}
@@ -996,9 +1010,21 @@ export function TestimonialsAndMapSection({onConsult}: TestimonialsAndMapSection
                       className="group/pin absolute -translate-x-1/2 -translate-y-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E8CFA4]"
                     >
                       {isActive ? (
-                        <span className="suthar-pin-callout">{hub.badge}</span>
+                        <span
+                          className={`suthar-pin-callout ${
+                            isFactory ? '!left-2 !translate-x-0' : ''
+                          }`}
+                        >
+                          {hub.title}
+                        </span>
                       ) : (
-                        <span className="suthar-pin-micro">{hub.badge}</span>
+                        <span
+                          className={`suthar-pin-micro ${
+                            isFactory ? '!left-2 !translate-x-0' : ''
+                          }`}
+                        >
+                          {isFactory ? "Suthar's Modular Factory" : hub.badge}
+                        </span>
                       )}
                       <StudioHubPinSvg isActive={isActive} isStudio={hub.id === 'studio'} />
                     </button>

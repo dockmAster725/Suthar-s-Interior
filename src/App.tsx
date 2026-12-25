@@ -14,6 +14,12 @@ import {WhatWeOfferSection} from './components/WhatWeOfferSection';
 import {WhyModularPage} from './components/WhyModularPage';
 import {OFFERINGS, OFFERING_TITLES, PROCESS_STEPS, STUDIO_CONTACT} from './data/siteData';
 import {FRAME_PATHS_HD, FRAME_PATHS_MOBILE} from './frames';
+import {
+  CLEAN_CORRIDOR_END,
+  CLEAN_ENTRY_END,
+  CLEAN_FRAME_COUNT,
+  CLEAN_ORIG_INDICES,
+} from './walkthroughMeta';
 
 type PageRoute = 'home' | 'modular';
 
@@ -31,40 +37,41 @@ const STUDIO_PILLARS = [
   'Turnkey Execution',
 ] as const;
 
-const PREFETCH_ASSET_URLS: readonly string[] = [
-  ...OFFERINGS.map((o) => o.image),
-  '/assets/opt/villa-fluted-hearth.webp',
-  '/assets/opt/villa-courtyard-cta.webp',
-  '/assets/opt/ahmedabad-vector-map.webp',
-  '/assets/opt/studio-logo.webp',
+const IMMEDIATE_NEXT_URLS: readonly string[] = [
   '/assets/modular/slide-1-kitchen.webp',
   '/assets/modular/slide-2-edge-banded.webp',
   '/assets/modular/slide-2-carpenter-cut.webp',
 ] as const;
 
+const PREFETCH_ASSET_URLS: readonly string[] = Array.from(
+  new Set([
+    ...OFFERINGS.map((o) => o.image),
+    ...PROCESS_STEPS.map((p) => p.photo),
+    '/assets/opt/villa-fluted-hearth.webp',
+    '/assets/opt/villa-courtyard-cta.webp',
+    '/assets/opt/ahmedabad-vector-map.webp',
+    '/assets/opt/studio-logo.webp?v=2',
+  ]),
+);
+
 type LoadedFrame = ImageBitmap | HTMLImageElement;
 
-function getFrameDimensions(frame: LoadedFrame): {width: number; height: number} {
+function getFrameSize(frame: LoadedFrame): {width: number; height: number} {
   if ('naturalWidth' in frame) {
     return {width: frame.naturalWidth, height: frame.naturalHeight};
   }
   return {width: frame.width, height: frame.height};
 }
 
-function progressToFrameIndex(progress: number, totalFrames: number): number {
-  const maxIdx = Math.max(0, totalFrames - 1);
-  if (maxIdx < 215) return progress * maxIdx;
-
-  // Smoothly pace through the bathroom + opposite wardrobe corridor (frames 199..209)
-  const entryEnd = 199;
-  const corridorEnd = 209;
-  if (progress <= 0.8) {
-    return (progress / 0.8) * entryEnd;
+function progressToCleanIndex(progress: number): number {
+  const maxIdx = Math.max(0, CLEAN_FRAME_COUNT - 1);
+  if (progress <= 0.78) {
+    return (progress / 0.78) * CLEAN_ENTRY_END;
   }
-  if (progress <= 0.925) {
-    return entryEnd + ((progress - 0.8) / 0.125) * (corridorEnd - entryEnd);
+  if (progress <= 0.91) {
+    return CLEAN_ENTRY_END + ((progress - 0.78) / 0.13) * (CLEAN_CORRIDOR_END - CLEAN_ENTRY_END);
   }
-  return corridorEnd + ((progress - 0.925) / 0.075) * (maxIdx - corridorEnd);
+  return CLEAN_CORRIDOR_END + ((progress - 0.91) / 0.09) * (maxIdx - CLEAN_CORRIDOR_END);
 }
 
 function getMobileFocalPan(progress: number): number {
@@ -81,71 +88,204 @@ function getMobileFocalPan(progress: number): number {
   return 0.5;
 }
 
-function drawStageFrame(
+function computeCoverCrop(
+  imgW: number,
+  imgH: number,
+  canvasWidth: number,
+  canvasHeight: number,
+  progress: number,
+) {
+  const canvasRatio = canvasWidth / canvasHeight;
+  const imgRatio = imgW / imgH;
+
+  let sx = 0;
+  let sy = 0;
+  let sw = imgW;
+  let sh = imgH;
+
+  if (imgRatio > canvasRatio) {
+    sw = imgH * canvasRatio;
+    const focalPan = canvasRatio < 1 ? getMobileFocalPan(progress) : 0.5;
+    sx = (imgW - sw) * focalPan;
+  } else {
+    sh = imgW / canvasRatio;
+    sy = (imgH - sh) * 0.5;
+  }
+
+  return {sx, sy, sw, sh, uOffset: sx / imgW, vOffset: sy / imgH, uScale: sw / imgW, vScale: sh / imgH};
+}
+
+interface GpuFrameRenderer {
+  draw(key: string, frame: LoadedFrame, canvasW: number, canvasH: number, progress: number): void;
+  resize(canvasW: number, canvasH: number): void;
+  dispose(): void;
+}
+
+function createGpuFrameRenderer(
+  canvas: HTMLCanvasElement,
+  maxGpuTextures: number,
+): GpuFrameRenderer | null {
+  const gl = canvas.getContext('webgl2', {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    preserveDrawingBuffer: false,
+    powerPreference: 'high-performance',
+  });
+  if (!gl) return null;
+
+  const vsSrc = `#version 300 es
+    in vec2 a_pos;
+    uniform vec2 u_uvOffset;
+    uniform vec2 u_uvScale;
+    out vec2 v_uv;
+    void main() {
+      vec2 rawUv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+      v_uv = u_uvOffset + rawUv * u_uvScale;
+      gl_Position = vec4(a_pos, 0.0, 1.0);
+    }`;
+  const fsSrc = `#version 300 es
+    precision mediump float;
+    uniform sampler2D u_tex;
+    in vec2 v_uv;
+    out vec4 outColor;
+    void main() {
+      outColor = texture(u_tex, v_uv);
+    }`;
+
+  const compile = (type: number, src: string) => {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, src);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  };
+
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) {
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    return null;
+  }
+
+  const prog = gl.createProgram();
+  if (!prog) return null;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    gl.deleteProgram(prog);
+    return null;
+  }
+
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+  const aPos = gl.getAttribLocation(prog, 'a_pos');
+  const uUvOffset = gl.getUniformLocation(prog, 'u_uvOffset');
+  const uUvScale = gl.getUniformLocation(prog, 'u_uvScale');
+  const uTex = gl.getUniformLocation(prog, 'u_tex');
+
+  gl.useProgram(prog);
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform1i(uTex, 0);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+
+  const texCache = new Map<string, WebGLTexture>();
+
+  const getTexture = (key: string, frame: LoadedFrame): WebGLTexture | null => {
+    const cached = texCache.get(key);
+    if (cached) {
+      texCache.delete(key);
+      texCache.set(key, cached);
+      return cached;
+    }
+
+    const tex = gl.createTexture();
+    if (!tex) return null;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+
+    texCache.set(key, tex);
+    while (texCache.size > maxGpuTextures) {
+      const oldest = texCache.keys().next().value;
+      if (oldest === undefined) break;
+      const oldTex = texCache.get(oldest);
+      texCache.delete(oldest);
+      if (oldTex) gl.deleteTexture(oldTex);
+    }
+    return tex;
+  };
+
+  return {
+    draw(key, frame, canvasW, canvasH, progress) {
+      const {width: imgW, height: imgH} = getFrameSize(frame);
+      if (!imgW || !imgH || !canvasW || !canvasH) return;
+      const tex = getTexture(key, frame);
+      if (!tex) return;
+
+      const {uOffset, vOffset, uScale, vScale} = computeCoverCrop(imgW, imgH, canvasW, canvasH, progress);
+      gl.viewport(0, 0, canvasW, canvasH);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform2f(uUvOffset, uOffset, vOffset);
+      gl.uniform2f(uUvScale, uScale, vScale);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    },
+    resize(canvasW, canvasH) {
+      gl.viewport(0, 0, canvasW, canvasH);
+    },
+    dispose() {
+      for (const tex of texCache.values()) gl.deleteTexture(tex);
+      texCache.clear();
+      if (quadBuf) gl.deleteBuffer(quadBuf);
+      gl.deleteProgram(prog);
+    },
+  };
+}
+
+function drawCoverFrame2D(
   ctx: CanvasRenderingContext2D,
   frame: LoadedFrame,
   canvasWidth: number,
   canvasHeight: number,
-  progress = 0,
-  isSettled = true,
+  progress: number,
 ) {
-  const {width: imgW, height: imgH} = getFrameDimensions(frame);
+  const {width: imgW, height: imgH} = getFrameSize(frame);
   if (!imgW || !imgH || !canvasWidth || !canvasHeight) return;
-
-  const canvasRatio = canvasWidth / canvasHeight;
-  const imgRatio = imgW / imgH;
-
-  ctx.globalAlpha = 1;
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = isSettled ? 'high' : 'low';
-
-  // Full-bleed edge-to-edge coverage on BOTH portrait phones and landscape desktops (zero 16:9 black bars)
-  let drawWidth = canvasWidth;
-  let drawHeight = canvasHeight;
-  let offsetX = 0;
-  let offsetY = 0;
-
-  if (imgRatio > canvasRatio) {
-    drawHeight = canvasHeight;
-    drawWidth = canvasHeight * imgRatio;
-    const focalPan = canvasRatio < 1 ? getMobileFocalPan(progress) : 0.5;
-    offsetX = (canvasWidth - drawWidth) * focalPan;
-  } else {
-    drawWidth = canvasWidth;
-    drawHeight = canvasWidth / imgRatio;
-    offsetY = (canvasHeight - drawHeight) * 0.5;
-  }
-
-  ctx.drawImage(
-    frame,
-    Math.round(offsetX),
-    Math.round(offsetY),
-    Math.round(drawWidth),
-    Math.round(drawHeight),
-  );
+  const {sx, sy, sw, sh} = computeCoverCrop(imgW, imgH, canvasWidth, canvasHeight, progress);
+  ctx.drawImage(frame, Math.round(sx), Math.round(sy), Math.round(sw), Math.round(sh), 0, 0, canvasWidth, canvasHeight);
 }
 
-function findNearestDecodedIndex(
-  decodedMap: Map<number, ImageBitmap>,
-  fallbackFrames: Array<HTMLImageElement | null>,
+function findNearestFrame(
+  fastFrames: Array<LoadedFrame | null>,
   targetIndex: number,
-  totalFrames: number,
 ): {index: number; frame: LoadedFrame} | null {
-  const exact = decodedMap.get(targetIndex);
+  const exact = fastFrames[targetIndex];
   if (exact) return {index: targetIndex, frame: exact};
-  const exactFallback = fallbackFrames[targetIndex];
-  if (exactFallback) return {index: targetIndex, frame: exactFallback};
 
-  for (let offset = 1; offset < totalFrames; offset++) {
+  for (let offset = 1; offset < fastFrames.length; offset++) {
     const prev = targetIndex - offset;
-    if (prev >= 0) {
-      const f = decodedMap.get(prev) ?? fallbackFrames[prev];
-      if (f) return {index: prev, frame: f};
+    if (prev >= 0 && fastFrames[prev]) {
+      return {index: prev, frame: fastFrames[prev]!};
     }
     const next = targetIndex + offset;
-    if (next < totalFrames) {
-      const f = decodedMap.get(next) ?? fallbackFrames[next];
-      if (f) return {index: next, frame: f};
+    if (next < fastFrames.length && fastFrames[next]) {
+      return {index: next, frame: fastFrames[next]!};
     }
   }
   return null;
@@ -162,16 +302,15 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
   const progressBarRef = useRef<HTMLDivElement | null>(null);
   const [canvasReady, setCanvasReady] = useState(false);
 
-  const initialFrameSrc = useMemo(() => FRAME_PATHS_HD[0], []);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    const walkthrough = walkthroughRef.current;
-    if (!canvas || !walkthrough) return;
-
-    const ctx = canvas.getContext('2d', {alpha: false});
-    if (!ctx) return;
-
+  const {initialFrameSrc, useMobilePack, packTag, allowHdSettle} = useMemo(() => {
+    if (typeof window === 'undefined') {
+      return {
+        initialFrameSrc: FRAME_PATHS_HD[0],
+        useMobilePack: false,
+        packTag: 'hd' as const,
+        allowHdSettle: true,
+      };
+    }
     const conn = (
       navigator as Navigator & {connection?: {saveData?: boolean; effectiveType?: string}}
     ).connection;
@@ -180,260 +319,399 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
       conn?.effectiveType === '2g' ||
       conn?.effectiveType === 'slow-2g' ||
       conn?.effectiveType === '3g';
-
-    // Serve HD frames by default; switch to compact 480p stream pack on 2G/3G or Data Saver
-    const packTag = lowBandwidth ? 'mob' : 'hd';
-    const framePaths = lowBandwidth ? FRAME_PATHS_MOBILE : FRAME_PATHS_HD;
-    const totalFrames = framePaths.length;
-    // Store compact compressed Blobs in RAM (~8MB HD / ~5MB mobile total)
-    // and decode only a bounded sliding window of GPU ImageBitmaps around the viewport (zero 1GB VRAM thrashing!)
-    const frameBlobs: Array<Blob | null> = new Array(totalFrames).fill(null);
-    const fallbackImages: Array<HTMLImageElement | null> = new Array(totalFrames).fill(null);
-    const decodedBitmaps = new Map<number, ImageBitmap>();
-    const decodingSet = new Set<number>();
-
     const isMobileScreen = window.innerWidth < 768;
-    const maxDecodedBitmaps = lowBandwidth ? 18 : isMobileScreen ? 24 : 36;
-    const maxDecodeConcurrency = lowBandwidth ? 2 : 3;
+    const useMob = lowBandwidth || isMobileScreen;
+    return {
+      initialFrameSrc: useMob ? FRAME_PATHS_MOBILE[0] : FRAME_PATHS_HD[0],
+      useMobilePack: useMob,
+      packTag: useMob ? ('mob' as const) : ('hd' as const),
+      allowHdSettle: !lowBandwidth,
+    };
+  }, []);
 
-    const abortController = new AbortController();
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const walkthrough = walkthroughRef.current;
+    if (!canvas || !walkthrough) return;
+
+    const maxGpuTextures = useMobilePack ? 52 : 84;
+    const gpuRenderer = createGpuFrameRenderer(canvas, maxGpuTextures);
+    const ctx2d = gpuRenderer ? null : canvas.getContext('2d', {alpha: false});
+    if (!gpuRenderer && !ctx2d) return;
+
+    const totalFrames = CLEAN_FRAME_COUNT;
+    const frameBlobs: Array<Blob | null> = new Array(totalFrames).fill(null);
+    const fastFrames: Array<LoadedFrame | null> = new Array(totalFrames).fill(null);
+    const decodingFlags = new Uint8Array(totalFrames);
+    const decodedSet = new Set<number>();
+    const maxLiveBitmaps = useMobilePack ? 80 : 140;
+
+    // Upgrade settled keyframes from 1440x810 masters only after scrolling stops cleanly
+    const hdPaths = FRAME_PATHS_HD;
+    const hdCache = new Map<number, LoadedFrame>();
+    const maxHdCache = useMobilePack ? 4 : 12;
+    let hdAbort: AbortController | null = null;
+    let settleTimer: number | null = null;
+    let scrollIdleTimer: number | null = null;
+    let warmTimer: number | null = null;
+
+    const streamAbort = new AbortController();
+    let activeDecodes = 0;
+
     let disposed = false;
-    let currentProgress = 0;
-    let targetProgress = 0;
-    let prevTargetProgress = 0;
-    let scrollDirection = 1;
+    let walkthroughTop = 0;
     let scrollableHeight = 1;
+    let lastViewportWidth = window.innerWidth;
     let lastDrawnIndex = -1;
     let lastDrawnProgress = -1;
-    let lastDrawnFrame: LoadedFrame | null = null;
-    let lastDrawnHighQuality = false;
-    let lastTimestamp = performance.now();
+    let lastDrawnIsHd = false;
     let rafId: number | null = null;
-    let idleWarmTimer: number | null = null;
-    let needsRender = true;
-    let activeTargetIndex = 0;
-    let decodePumpRunning = false;
+    let hasPaintedOnce = false;
+    let isPortrait = window.innerHeight > window.innerWidth;
+
+    let targetProgress = 0;
+    let displayProgress = 0;
+    let lastTickMs = 0;
+    let lastTargetProgress = 0;
+    let scrollDir = 1;
+    let isActivelyScrolling = false;
+    let warmupStarted = false;
 
     const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     reducedMotionRef.current = reducedMotionQuery.matches;
 
-    const measureScrollableHeight = () => {
+    if (ctx2d) {
+      ctx2d.imageSmoothingEnabled = true;
+      ctx2d.imageSmoothingQuality = 'low';
+    }
+
+    const measureLayout = () => {
+      const rect = walkthrough.getBoundingClientRect();
+      walkthroughTop = rect.top + window.scrollY;
       scrollableHeight = Math.max(1, walkthrough.offsetHeight - window.innerHeight);
+      isPortrait = window.innerHeight > window.innerWidth;
     };
 
-    const getWalkthroughProgress = () => {
-      const rect = walkthrough.getBoundingClientRect();
-      const scrolledInside = Math.min(Math.max(-rect.top, 0), scrollableHeight);
+    const getProgress = () => {
+      const scrolledInside = Math.min(Math.max(window.scrollY - walkthroughTop, 0), scrollableHeight);
       return Math.min(Math.max(scrolledInside / scrollableHeight, 0), 1);
     };
 
-    const evictDistantBitmaps = () => {
-      while (decodedBitmaps.size > maxDecodedBitmaps) {
-        let farthestIdx = -1;
-        let farthestDist = -1;
-        for (const idx of decodedBitmaps.keys()) {
-          if (idx === lastDrawnIndex || idx === activeTargetIndex) continue;
-          const dist = Math.abs(idx - activeTargetIndex);
-          if (dist > farthestDist) {
-            farthestDist = dist;
-            farthestIdx = idx;
-          }
-        }
-        if (farthestIdx === -1) break;
-        const bitmap = decodedBitmaps.get(farthestIdx);
-        decodedBitmaps.delete(farthestIdx);
-        bitmap?.close();
+    const touchHdCache = (index: number, frame: LoadedFrame) => {
+      if (hdCache.has(index)) hdCache.delete(index);
+      hdCache.set(index, frame);
+      while (hdCache.size > maxHdCache) {
+        const oldestKey = hdCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldFrame = hdCache.get(oldestKey);
+        hdCache.delete(oldestKey);
+        if (oldFrame && 'close' in oldFrame) oldFrame.close();
       }
     };
 
-    const pickNextDecodeIndex = (): number => {
-      const ahead = isMobileScreen ? 14 : 22;
-      const behind = isMobileScreen ? 7 : 10;
-
-      // 1. Always prioritize exact target frame first
-      if (
-        frameBlobs[activeTargetIndex] &&
-        !decodedBitmaps.has(activeTargetIndex) &&
-        !decodingSet.has(activeTargetIndex)
-      ) {
-        return activeTargetIndex;
-      }
-
-      // 2. Prioritize lookahead frames in active scroll direction
-      for (let step = 1; step <= ahead; step++) {
-        const idx = activeTargetIndex + step * scrollDirection;
-        if (
-          idx >= 0 &&
-          idx < totalFrames &&
-          frameBlobs[idx] &&
-          !decodedBitmaps.has(idx) &&
-          !decodingSet.has(idx)
-        ) {
-          return idx;
+    const evictDistantBitmaps = (centerIdx: number) => {
+      if (decodedSet.size <= maxLiveBitmaps) return;
+      let farthestIdx = -1;
+      let farthestDist = -1;
+      for (const idx of decodedSet) {
+        // Keep opening 24 frames resident for instant return-to-top
+        if (idx < 24) continue;
+        const dist = Math.abs(idx - centerIdx);
+        if (dist > farthestDist) {
+          farthestDist = dist;
+          farthestIdx = idx;
         }
       }
-
-      // 3. Keep frames just behind scroll position hot for instant reverse scrolling
-      for (let step = 1; step <= behind; step++) {
-        const idx = activeTargetIndex - step * scrollDirection;
-        if (
-          idx >= 0 &&
-          idx < totalFrames &&
-          frameBlobs[idx] &&
-          !decodedBitmaps.has(idx) &&
-          !decodingSet.has(idx)
-        ) {
-          return idx;
-        }
+      if (farthestIdx >= 0 && farthestDist > 35) {
+        const old = fastFrames[farthestIdx];
+        fastFrames[farthestIdx] = null;
+        decodedSet.delete(farthestIdx);
+        if (old && 'close' in old) old.close();
       }
-
-      return -1;
     };
 
-    const pumpDecodeWindow = () => {
-      if (disposed || decodePumpRunning || typeof createImageBitmap !== 'function') return;
-      decodePumpRunning = true;
-
-      const run = () => {
-        if (disposed) {
-          decodePumpRunning = false;
-          return;
-        }
-        while (decodingSet.size < maxDecodeConcurrency) {
-          const nextIdx = pickNextDecodeIndex();
-          if (nextIdx === -1) {
-            decodePumpRunning = false;
-            return;
-          }
-          const blob = frameBlobs[nextIdx];
-          if (!blob) continue;
-
-          decodingSet.add(nextIdx);
-          createImageBitmap(blob)
-            .then((bitmap) => {
-              decodingSet.delete(nextIdx);
-              if (disposed) {
-                bitmap.close();
-                return;
-              }
-              const old = decodedBitmaps.get(nextIdx);
-              if (old) old.close();
-              decodedBitmaps.set(nextIdx, bitmap);
-              evictDistantBitmaps();
-
-              if (
-                lastDrawnFrame === null ||
-                Math.abs(nextIdx - activeTargetIndex) < Math.abs(lastDrawnIndex - activeTargetIndex) ||
-                nextIdx === activeTargetIndex
-              ) {
-                needsRender = true;
-                scheduleTick();
-              }
-              run();
-            })
-            .catch(() => {
-              decodingSet.delete(nextIdx);
-              run();
-            });
-        }
-      };
-
-      run();
-    };
-
-    const renderFrame = (progress: number, force = false, isSettled = true) => {
+    const paint = (progress: number, allowHd: boolean, force = false) => {
       const clamped = Math.min(Math.max(progress, 0), 1);
       if (progressBarRef.current) {
         progressBarRef.current.style.transform = `scaleX(${clamped})`;
       }
 
-      const exactIndex = progressToFrameIndex(clamped, totalFrames);
-      const frameIndex = Math.round(exactIndex);
-      const match = findNearestDecodedIndex(decodedBitmaps, fallbackImages, frameIndex, totalFrames);
-      if (!match) return;
-
-      const isPortrait = canvas.height > canvas.width;
+      const targetIdx = Math.min(
+        Math.max(Math.round(progressToCleanIndex(clamped)), 0),
+        totalFrames - 1,
+      );
+      const hdMatch = allowHd ? hdCache.get(targetIdx) : undefined;
       const panChanged = isPortrait && Math.abs(clamped - lastDrawnProgress) >= 0.002;
-      const qualityUpgradeNeeded = isSettled && !lastDrawnHighQuality;
-      if (!force && match.frame === lastDrawnFrame && !panChanged && !qualityUpgradeNeeded) {
-        return;
+
+      if (!force && !panChanged && targetIdx === lastDrawnIndex) {
+        if (!hdMatch || lastDrawnIsHd) return;
       }
 
-      const wasFirstDraw = lastDrawnFrame === null;
+      const match = hdMatch
+        ? {index: targetIdx, frame: hdMatch}
+        : findNearestFrame(fastFrames, targetIdx);
+      if (!match) return;
+
+      const isHd = Boolean(hdMatch);
+      if (gpuRenderer) {
+        const key = `${isHd ? 'hd' : 'f'}-${match.index}`;
+        gpuRenderer.draw(key, match.frame, canvas.width, canvas.height, clamped);
+      } else if (ctx2d) {
+        drawCoverFrame2D(ctx2d, match.frame, canvas.width, canvas.height, clamped);
+      }
+
       lastDrawnIndex = match.index;
       lastDrawnProgress = clamped;
-      lastDrawnFrame = match.frame;
-      lastDrawnHighQuality = isSettled;
-      drawStageFrame(ctx, match.frame, canvas.width, canvas.height, clamped, isSettled);
-      if (wasFirstDraw) {
+      lastDrawnIsHd = isHd;
+
+      if (!hasPaintedOnce) {
+        hasPaintedOnce = true;
         setCanvasReady(true);
       }
     };
 
-    const tick = (now: number) => {
-      rafId = null;
-      if (disposed) return;
+    const scheduleHdUpgrade = (targetIndex: number) => {
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      if (hdAbort) {
+        hdAbort.abort();
+        hdAbort = null;
+      }
+      const origIdx = CLEAN_ORIG_INDICES[targetIndex];
+      if (!allowHdSettle || origIdx === undefined || origIdx < 0 || hdCache.has(targetIndex)) {
+        return;
+      }
 
-      const dt = Math.max(0.001, Math.min((now - lastTimestamp) / 1000, 0.05));
-      lastTimestamp = now;
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        if (disposed || isActivelyScrolling) return;
 
-      const diff = targetProgress - currentProgress;
-      const isSettled = reducedMotionRef.current || Math.abs(diff) < 0.0008;
-      if (isSettled) {
-        if (currentProgress !== targetProgress || !lastDrawnHighQuality) {
-          currentProgress = targetProgress;
-          needsRender = true;
+        const url = hdPaths[origIdx];
+        if (!url) return;
+
+        const controller = new AbortController();
+        hdAbort = controller;
+
+        if (typeof createImageBitmap === 'function') {
+          fetch(url, {signal: controller.signal})
+            .then((res) => {
+              if (!res.ok) throw new Error(`HD fetch ${res.status}`);
+              return res.blob();
+            })
+            .then((blob) => createImageBitmap(blob))
+            .then((bitmap) => {
+              if (disposed || controller.signal.aborted || isActivelyScrolling) {
+                bitmap.close();
+                return;
+              }
+              touchHdCache(targetIndex, bitmap);
+              const nowIdx = Math.round(progressToCleanIndex(targetProgress));
+              if (nowIdx === targetIndex) {
+                paint(displayProgress, true, true);
+              }
+            })
+            .catch(() => {});
+        } else {
+          const img = new Image();
+          img.decoding = 'async';
+          img.src = url;
+          img.onload = () => {
+            if (disposed || controller.signal.aborted) return;
+            touchHdCache(targetIndex, img);
+            const nowIdx = Math.round(progressToCleanIndex(targetProgress));
+            if (nowIdx === targetIndex) {
+              paint(displayProgress, true, true);
+            }
+          };
         }
-      } else {
-        const rate = isMobileScreen ? 18 : 22;
-        const damping = 1 - Math.exp(-rate * dt);
-        currentProgress += diff * damping;
-        needsRender = true;
+      }, 360);
+    };
+
+    const pickNextDecodeIndex = (): number => {
+      const centerIdx = Math.min(
+        Math.max(Math.round(progressToCleanIndex(targetProgress)), 0),
+        totalFrames - 1,
+      );
+
+      // Urgently prioritize exact active frame & immediate lookahead
+      const lookMax = isActivelyScrolling ? 10 : 32;
+      for (let step = 0; step <= lookMax; step++) {
+        const ahead = centerIdx + step * scrollDir;
+        if (ahead >= 0 && ahead < totalFrames && frameBlobs[ahead] && !fastFrames[ahead] && !decodingFlags[ahead]) {
+          return ahead;
+        }
+        const behind = centerIdx - step * scrollDir;
+        if (behind >= 0 && behind < totalFrames && frameBlobs[behind] && !fastFrames[behind] && !decodingFlags[behind]) {
+          return behind;
+        }
       }
 
-      if (needsRender) {
-        renderFrame(currentProgress, false, isSettled);
-        needsRender = false;
-      }
+      // While user is scrolling actively, NEVER saturate background threads with distant frames
+      if (isActivelyScrolling) return -1;
 
-      if (!isSettled) {
-        rafId = requestAnimationFrame(tick);
+      // Quiet fill of remaining buffered frames
+      for (let i = 0; i < totalFrames; i++) {
+        if (frameBlobs[i] && !fastFrames[i] && !decodingFlags[i]) {
+          return i;
+        }
+      }
+      return -1;
+    };
+
+    const pumpDecodes = () => {
+      if (disposed) return;
+      const limit = isActivelyScrolling ? 2 : hasPaintedOnce ? 2 : 3;
+      while (activeDecodes < limit) {
+        const index = pickNextDecodeIndex();
+        if (index < 0) break;
+        const blob = frameBlobs[index];
+        if (!blob) break;
+
+        decodingFlags[index] = 1;
+        activeDecodes++;
+
+        if (typeof createImageBitmap === 'function') {
+          createImageBitmap(blob)
+            .then((bitmap) => {
+              activeDecodes--;
+              decodingFlags[index] = 0;
+              if (disposed) {
+                bitmap.close();
+                return;
+              }
+              const old = fastFrames[index];
+              if (old && 'close' in old) old.close();
+              fastFrames[index] = bitmap;
+              decodedSet.add(index);
+
+              const activeIdx = Math.round(progressToCleanIndex(displayProgress));
+              evictDistantBitmaps(activeIdx);
+
+              if (!hasPaintedOnce || Math.abs(index - activeIdx) <= 2) {
+                paint(displayProgress, !isActivelyScrolling, true);
+              }
+              pumpDecodes();
+            })
+            .catch(() => {
+              activeDecodes--;
+              decodingFlags[index] = 0;
+              pumpDecodes();
+            });
+        } else {
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.decoding = 'async';
+          img.onload = () => {
+            URL.revokeObjectURL(url);
+            activeDecodes--;
+            decodingFlags[index] = 0;
+            if (disposed) return;
+            fastFrames[index] = img;
+            decodedSet.add(index);
+            if (!hasPaintedOnce) paint(displayProgress, true, true);
+            pumpDecodes();
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            activeDecodes--;
+            decodingFlags[index] = 0;
+            pumpDecodes();
+          };
+          img.src = url;
+        }
       }
     };
 
     const scheduleTick = () => {
       if (disposed || rafId !== null) return;
-      lastTimestamp = performance.now();
-      rafId = requestAnimationFrame(tick);
+      rafId = requestAnimationFrame(renderTick);
     };
 
-    const updateTargetFromScroll = () => {
-      prevTargetProgress = targetProgress;
-      targetProgress = getWalkthroughProgress();
-      if (targetProgress > prevTargetProgress + 0.0001) {
-        scrollDirection = 1;
-      } else if (targetProgress < prevTargetProgress - 0.0001) {
-        scrollDirection = -1;
+    const renderTick = (nowMs: number) => {
+      rafId = null;
+      if (disposed) return;
+
+      const dt = lastTickMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - lastTickMs) / 1000)) : 1 / 60;
+      lastTickMs = nowMs;
+
+      targetProgress = getProgress();
+      const diff = targetProgress - displayProgress;
+
+      // High-stiffness ease (rate=34) keeps touch/trackpad instant while turning wheel clicks into crisp 60/120fps motion
+      if (reducedMotionRef.current || Math.abs(diff) <= 0.00025) {
+        displayProgress = targetProgress;
+        paint(displayProgress, true);
+        const settledIdx = Math.min(
+          Math.max(Math.round(progressToCleanIndex(displayProgress)), 0),
+          totalFrames - 1,
+        );
+        scheduleHdUpgrade(settledIdx);
+        return;
       }
-      activeTargetIndex = Math.round(progressToFrameIndex(targetProgress, totalFrames));
-      if (reducedMotionRef.current) {
-        currentProgress = targetProgress;
-        needsRender = true;
+
+      const alpha = 1 - Math.exp(-34 * dt);
+      displayProgress += diff * alpha;
+      paint(displayProgress, false);
+
+      // Pre-decode up to 6 frames ahead of scroll before the camera lands on them
+      const curIdx = Math.min(
+        Math.max(Math.round(progressToCleanIndex(displayProgress)), 0),
+        totalFrames - 1,
+      );
+      const lookIdx = Math.min(Math.max(curIdx + scrollDir * 5, 0), totalFrames - 1);
+      if (!fastFrames[curIdx] || !fastFrames[lookIdx]) {
+        pumpDecodes();
       }
-      pumpDecodeWindow();
+
       scheduleTick();
     };
 
-    const resizeCanvas = () => {
-      measureScrollableHeight();
-      const rawDpr = window.devicePixelRatio || 1;
+    const onScroll = () => {
+      if (disposed) return;
+      const nextTarget = getProgress();
+      if (nextTarget !== lastTargetProgress) {
+        scrollDir = nextTarget > lastTargetProgress ? 1 : -1;
+        lastTargetProgress = nextTarget;
+      }
+      targetProgress = nextTarget;
+      isActivelyScrolling = true;
+      if (hdAbort) {
+        hdAbort.abort();
+        hdAbort = null;
+      }
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (scrollIdleTimer !== null) window.clearTimeout(scrollIdleTimer);
+      scrollIdleTimer = window.setTimeout(() => {
+        scrollIdleTimer = null;
+        isActivelyScrolling = false;
+        pumpDecodes();
+        const settledIdx = Math.min(
+          Math.max(Math.round(progressToCleanIndex(displayProgress)), 0),
+          totalFrames - 1,
+        );
+        scheduleHdUpgrade(settledIdx);
+      }, 110);
+
+      scheduleTick();
+    };
+
+    const applyCanvasSize = () => {
+      measureLayout();
       const width = window.innerWidth;
       const height = window.innerHeight;
-      let dpr = Math.min(rawDpr, 1.5);
-      // Cap total canvas rasterized pixels to <= 1.85M for silky 60fps compositing on all devices
-      const maxPixels = 1_850_000;
+      // WebGL2 draws crisp 1.5x Retina viewport in <0.15ms on GPU without Skia overhead
+      let dpr = Math.min(window.devicePixelRatio || 1, gpuRenderer ? 1.5 : 1.0);
+      const maxPixels = gpuRenderer
+        ? useMobilePack
+          ? 780_000
+          : 2_100_000
+        : useMobilePack
+          ? 520_000
+          : 1_200_000;
       if (width * height * dpr * dpr > maxPixels) {
-        dpr = Math.max(1, Math.sqrt(maxPixels / Math.max(1, width * height)));
+        dpr = Math.max(0.85, Math.sqrt(maxPixels / Math.max(1, width * height)));
       }
       const pixelWidth = Math.max(1, Math.round(width * dpr));
       const pixelHeight = Math.max(1, Math.round(height * dpr));
@@ -441,61 +719,32 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
       if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
         canvas.width = pixelWidth;
         canvas.height = pixelHeight;
-        const match = findNearestDecodedIndex(
-          decodedBitmaps,
-          fallbackImages,
-          lastDrawnIndex >= 0 ? lastDrawnIndex : activeTargetIndex,
-          totalFrames,
-        );
-        if (match) {
-          lastDrawnHighQuality = true;
-          drawStageFrame(ctx, match.frame, canvas.width, canvas.height, currentProgress, true);
+        if (gpuRenderer) {
+          gpuRenderer.resize(pixelWidth, pixelHeight);
+        } else if (ctx2d) {
+          ctx2d.imageSmoothingEnabled = true;
+          ctx2d.imageSmoothingQuality = 'low';
         }
-      }
-
-      needsRender = true;
-      updateTargetFromScroll();
-    };
-
-    const storeFrameBlob = (index: number, bytes: Uint8Array) => {
-      if (disposed || index < 0 || index >= totalFrames || frameBlobs[index]) return;
-      frameBlobs[index] = new Blob([bytes.slice()], {type: 'image/webp'});
-      if (lastDrawnFrame === null || Math.abs(index - activeTargetIndex) <= 24) {
-        pumpDecodeWindow();
+        paint(displayProgress, !isActivelyScrolling, true);
       }
     };
 
-    const loadFrameFallback = async (index: number, highPriority = false) => {
-      if (decodedBitmaps.has(index) || fallbackImages[index] || disposed) return;
-
-      const img = new Image();
-      img.decoding = 'async';
-      if (highPriority && 'fetchPriority' in img) {
-        (img as HTMLImageElement & {fetchPriority: string}).fetchPriority = 'high';
+    const handleResize = () => {
+      const nextWidth = window.innerWidth;
+      if (useMobilePack && nextWidth === lastViewportWidth) {
+        measureLayout();
+        return;
       }
-      img.src = framePaths[index];
-
-      await new Promise<void>((resolve, reject) => {
-        if (img.complete && img.naturalWidth > 0) {
-          resolve();
-          return;
-        }
-        img.onload = () => resolve();
-        img.onerror = () => reject(new Error(`Failed to load frame ${index}`));
-      });
-
-      if (disposed) return;
-      fallbackImages[index] = img;
-      if (lastDrawnFrame === null || index === activeTargetIndex) {
-        needsRender = true;
-        scheduleTick();
-      }
+      lastViewportWidth = nextWidth;
+      applyCanvasSize();
+      scheduleTick();
     };
 
     const streamPack = async (
       url: string,
-      priority: 'high' | 'low' = 'high',
+      priority: 'high' | 'low',
       prefetched?: Promise<Response>,
+      eagerDecode = false,
     ) => {
       let response: Response;
       if (prefetched) {
@@ -503,22 +752,25 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
           response = await prefetched;
         } catch {
           response = await fetch(url, {
-            signal: abortController.signal,
+            signal: streamAbort.signal,
             priority,
           } as RequestInit & {priority?: string});
         }
       } else {
         response = await fetch(url, {
-          signal: abortController.signal,
+          signal: streamAbort.signal,
           priority,
         } as RequestInit & {priority?: string});
       }
-      if (disposed) return;
-      if (!response.ok) {
-        throw new Error(`Failed to fetch frame pack ${url} (${response.status})`);
-      }
+      if (disposed || !response.ok) return;
 
-      const maxFrameBytes = 4 * 1024 * 1024;
+      const maxFrameBytes = 2 * 1024 * 1024;
+      const pushFrame = (idx: number, bytes: Uint8Array) => {
+        if (disposed || idx < 0 || idx >= totalFrames || frameBlobs[idx]) return;
+        frameBlobs[idx] = new Blob([bytes.slice()], {type: 'image/webp'});
+        if (eagerDecode || idx < 45) pumpDecodes();
+      };
+
       const reader = response.body?.getReader();
       if (!reader) {
         const buf = new Uint8Array(await response.arrayBuffer());
@@ -528,17 +780,15 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
           const frameIdx = view.getUint32(pos, true);
           const byteLen = view.getUint32(pos + 4, true);
           pos += 8;
-          if (byteLen === 0 || byteLen > maxFrameBytes || frameIdx >= totalFrames) {
-            throw new Error(`Corrupt frame pack header in ${url}`);
-          }
+          if (byteLen === 0 || byteLen > maxFrameBytes || frameIdx >= totalFrames) break;
           if (pos + byteLen > buf.byteLength) break;
-          storeFrameBlob(frameIdx, buf.subarray(pos, pos + byteLen));
+          pushFrame(frameIdx, buf.subarray(pos, pos + byteLen));
           pos += byteLen;
         }
+        pumpDecodes();
         return;
       }
 
-      // Dynamic read buffer for zero O(N^2) allocations while streaming chunks progressively
       let capacity = 256 * 1024;
       let buffer = new Uint8Array(capacity);
       let start = 0;
@@ -567,189 +817,153 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
         const {done, value} = await reader.read();
         if (value && value.byteLength > 0) {
           appendChunk(value);
-
           while (end - start >= 8) {
             const view = new DataView(buffer.buffer, buffer.byteOffset + start, 8);
             const frameIdx = view.getUint32(0, true);
             const byteLen = view.getUint32(4, true);
             if (byteLen === 0 || byteLen > maxFrameBytes || frameIdx >= totalFrames) {
-              throw new Error(`Corrupt frame pack header in ${url}`);
+              return;
             }
             if (end - start < 8 + byteLen) break;
-
             const payloadStart = start + 8;
             const payloadEnd = payloadStart + byteLen;
-            storeFrameBlob(frameIdx, buffer.subarray(payloadStart, payloadEnd));
+            pushFrame(frameIdx, buffer.subarray(payloadStart, payloadEnd));
             start = payloadEnd;
           }
         }
         if (done) break;
       }
+      pumpDecodes();
     };
 
-    const warmSectionImages = () => {
-      if (disposed || lowBandwidth) return;
+    const warmSectionImagesIdle = () => {
+      if (disposed || !allowHdSettle || warmupStarted) return;
+      warmupStarted = true;
+      const allUrls = [...IMMEDIATE_NEXT_URLS, ...PREFETCH_ASSET_URLS];
       let cursor = 0;
-      const workers = Array.from({length: 2}, async () => {
-        while (!disposed && cursor < PREFETCH_ASSET_URLS.length) {
-          const url = PREFETCH_ASSET_URLS[cursor++];
+      const step = async () => {
+        while (!disposed && cursor < allUrls.length) {
+          if (isActivelyScrolling) {
+            warmTimer = window.setTimeout(() => void step(), 180);
+            return;
+          }
+          const url = allUrls[cursor++];
           const img = new Image();
           img.decoding = 'async';
           img.src = url;
           try {
-            if (typeof img.decode === 'function') {
-              await img.decode();
-            } else {
-              await new Promise<void>((resolve) => {
-                img.onload = () => resolve();
-                img.onerror = () => resolve();
-              });
-            }
-          } catch {
-            // Skip decode errors gracefully
-          }
+            if (typeof img.decode === 'function') await img.decode();
+          } catch {}
         }
-      });
-      void Promise.all(workers);
+      };
+      void step();
     };
 
-    const scheduleIdleWarm = () => {
-      if (disposed || lowBandwidth) return;
-      idleWarmTimer = window.setTimeout(warmSectionImages, 400);
-    };
-
-    const preloadAllFrames = async () => {
-      const openUrl = `/assets/packs/${packTag}-open.pak`;
-      const sparseUrl = `/assets/packs/${packTag}-sparse.pak`;
-      const fillUrl = `/assets/packs/${packTag}-fill.pak`;
+    const loadAllFrames = async () => {
+      const openUrl = `/assets/packs/${packTag}-fast-open.pak`;
+      const restUrl = `/assets/packs/${packTag}-fast-rest.pak`;
 
       const winPrefetch = window as Window & {
-        __SUTHAR_PACK_PREFETCH__?: {
-          tag?: string;
-          openUrl?: string;
-          sparseUrl?: string;
-          openPromise?: Promise<Response>;
-          sparsePromise?: Promise<Response>;
-        };
+        __SUTHAR_FAST_PREFETCH__?: {tag?: string; promise?: Promise<Response>};
       };
-      const prefetchBag = winPrefetch.__SUTHAR_PACK_PREFETCH__;
+      const bag = winPrefetch.__SUTHAR_FAST_PREFETCH__;
       let earlyOpenPromise: Promise<Response> | undefined;
-      let earlySparsePromise: Promise<Response> | undefined;
-      if (prefetchBag && prefetchBag.tag === packTag) {
-        earlyOpenPromise = prefetchBag.openPromise;
-        earlySparsePromise = prefetchBag.sparsePromise;
-        delete winPrefetch.__SUTHAR_PACK_PREFETCH__;
+      if (bag && bag.tag === packTag) {
+        earlyOpenPromise = bag.promise;
+        delete winPrefetch.__SUTHAR_FAST_PREFETCH__;
       }
 
-      // Paint Frame 0 immediately while compressed binary packs stream into ~8MB RAM
-      const frame0Task = loadFrameFallback(0, true).catch(() => undefined);
-      const openTask = streamPack(openUrl, 'high', earlyOpenPromise).catch(() => undefined);
-      const sparseTask = streamPack(sparseUrl, 'high', earlySparsePromise).catch(() => undefined);
-
-      await openTask;
+      // Stream & decode opening 45 frames first with zero background noise
+      await streamPack(openUrl, 'high', earlyOpenPromise, true).catch(() => undefined);
       if (disposed) return;
 
-      const earlyFillPromise = fetch(fillUrl, {
-        signal: abortController.signal,
-        priority: 'auto',
-      } as RequestInit & {priority?: string});
-      earlyFillPromise.catch(() => {});
+      if (allowHdSettle && !isActivelyScrolling && Math.round(progressToCleanIndex(targetProgress)) === 0) {
+        scheduleHdUpgrade(0);
+      }
 
-      await Promise.allSettled([frame0Task, sparseTask]);
+      // Buffer remaining 226 WebP blobs silently in RAM and decode cleanly during idle moments
+      await streamPack(restUrl, 'low', undefined, false).catch(() => undefined);
       if (disposed) return;
 
-      // Stream remaining frames as lightweight compressed Blobs (zero decode stutter!)
-      await streamPack(fillUrl, 'low', earlyFillPromise).catch(() => undefined);
-      if (disposed) return;
-
-      pumpDecodeWindow();
-      scheduleIdleWarm();
+      warmTimer = window.setTimeout(warmSectionImagesIdle, 350);
     };
 
     const handleMotionChange = (event: MediaQueryListEvent) => {
       reducedMotionRef.current = event.matches;
-      if (reducedMotionRef.current) {
-        currentProgress = targetProgress;
-        needsRender = true;
-        scheduleTick();
-      }
     };
 
-    resizeCanvas();
-    currentProgress = getWalkthroughProgress();
-    targetProgress = currentProgress;
-    prevTargetProgress = currentProgress;
-    activeTargetIndex = Math.round(progressToFrameIndex(currentProgress, totalFrames));
-    void preloadAllFrames();
+    measureLayout();
+    targetProgress = getProgress();
+    displayProgress = targetProgress;
+    applyCanvasSize();
+    paint(displayProgress, true, true);
+    void loadAllFrames();
 
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
-        measureScrollableHeight();
-        updateTargetFromScroll();
+        measureLayout();
       });
       resizeObserver.observe(walkthrough);
     }
 
-    window.addEventListener('scroll', updateTargetFromScroll, {passive: true});
-    window.addEventListener('resize', resizeCanvas, {passive: true});
-    window.visualViewport?.addEventListener('resize', resizeCanvas, {passive: true});
+    window.addEventListener('scroll', onScroll, {passive: true});
+    window.addEventListener('resize', handleResize, {passive: true});
     reducedMotionQuery.addEventListener('change', handleMotionChange);
 
     return () => {
       disposed = true;
-      abortController.abort();
+      streamAbort.abort();
+      hdAbort?.abort();
       if (rafId !== null) cancelAnimationFrame(rafId);
-      if (idleWarmTimer !== null) window.clearTimeout(idleWarmTimer);
-      for (const bitmap of decodedBitmaps.values()) {
-        bitmap.close();
-      }
-      decodedBitmaps.clear();
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      if (scrollIdleTimer !== null) window.clearTimeout(scrollIdleTimer);
+      if (warmTimer !== null) window.clearTimeout(warmTimer);
       frameBlobs.fill(null);
-      fallbackImages.fill(null);
+      decodedSet.clear();
+      for (const frame of fastFrames) {
+        if (frame && 'close' in frame) frame.close();
+      }
+      fastFrames.fill(null);
+      for (const frame of hdCache.values()) {
+        if ('close' in frame) frame.close();
+      }
+      hdCache.clear();
+      gpuRenderer?.dispose();
       resizeObserver?.disconnect();
-      window.removeEventListener('scroll', updateTargetFromScroll);
-      window.removeEventListener('resize', resizeCanvas);
-      window.visualViewport?.removeEventListener('resize', resizeCanvas);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', handleResize);
       reducedMotionQuery.removeEventListener('change', handleMotionChange);
     };
-  }, [reducedMotionRef]);
+  }, [allowHdSettle, packTag, reducedMotionRef, useMobilePack]);
 
   return (
     <div ref={walkthroughRef} className="relative w-full">
-      {/* Sticky Full-Viewport 3D House Stage */}
-      <div className="sticky top-0 z-0 h-dvh w-full overflow-hidden bg-[#0b0907] isolate [contain:layout_paint]">
-        {!canvasReady ? (
-          <img
-            src={initialFrameSrc}
-            alt="Suthar's Interior residence entrance walkthrough"
-            decoding="sync"
-            className="pointer-events-none absolute inset-0 h-full w-full object-cover object-center"
-          />
-        ) : null}
+      {/* Sticky Full-Viewport Walkthrough Stage */}
+      <div className="sticky top-0 z-0 h-lvh w-full overflow-hidden bg-[#0b0907]">
+        <img
+          src={initialFrameSrc}
+          alt="Suthar's Interior residence entrance walkthrough"
+          decoding="sync"
+          className={`pointer-events-none absolute inset-0 h-full w-full object-cover object-center ${
+            canvasReady ? 'hidden' : 'block'
+          }`}
+        />
 
         <canvas
           ref={canvasRef}
           aria-label="Scroll-driven architectural house walkthrough"
-          className="pointer-events-none block h-full w-full transform-gpu will-change-transform"
+          className="pointer-events-none block h-full w-full"
         />
 
-        {/* Feather-soft contrast scrim keeping left text readable while leaving right-hand wardrobe bright & clear */}
+        {/* Single lightweight directional scrim per viewport to eliminate stacked gradient overdraw */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-10 hidden bg-[linear-gradient(90deg,rgba(10,8,6,0.72)_0%,rgba(10,8,6,0.34)_40%,rgba(10,8,6,0.04)_68%,rgba(10,8,6,0)_100%)] md:block"
+          className="pointer-events-none absolute inset-0 z-10 hidden bg-[linear-gradient(90deg,rgba(10,8,6,0.74)_0%,rgba(10,8,6,0.34)_38%,rgba(10,8,6,0.06)_66%,rgba(10,8,6,0)_100%),linear-gradient(180deg,rgba(8,6,4,0.5)_0%,rgba(8,6,4,0)_18%,rgba(8,6,4,0)_76%,rgba(8,6,4,0.72)_100%)] md:block"
         />
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 z-10 bg-[linear-gradient(180deg,rgba(11,9,7,0.74)_0%,rgba(11,9,7,0.14)_28%,rgba(11,9,7,0.16)_60%,rgba(11,9,7,0.88)_100%)] md:hidden"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 z-10 hidden h-28 bg-gradient-to-b from-[#080604]/70 to-transparent md:block"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-10 hidden h-40 bg-gradient-to-t from-[#080604]/80 to-transparent md:block"
         />
 
         {/* Subtle Architectural Scroll Progress Hairline */}
@@ -762,11 +976,11 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
         </div>
       </div>
 
-      {/* Scrolling Narrative Overlays synced to the house tour */}
-      <div className="text-legible relative z-20 -mt-[100dvh]">
+      {/* Scrolling Narrative Overlays synced to the house tour (locked lvh heights prevent mobile URL-bar jitter) */}
+      <div className="relative z-20 -mt-[100lvh]">
         {/* Stop 1: Entrance Door -> Living Room & TV Wall */}
-        <section id="home" className="mx-auto min-h-[175dvh] max-w-7xl px-4 sm:px-8 md:min-h-[155dvh]">
-          <div className="flex min-h-dvh flex-col justify-between pt-20 pb-24 sm:pt-28 md:pb-12">
+        <section id="home" className="mx-auto min-h-[142lvh] max-w-7xl px-4 sm:px-8 md:min-h-[130lvh]">
+          <div className="flex min-h-lvh flex-col justify-between pt-20 pb-24 sm:pt-28 md:pb-12">
             <div className="max-w-3xl pt-2 sm:pt-6">
               <p className="font-mono text-[11px] tracking-[0.12em] text-[#E8CFA4] uppercase">
                 Ahmedabad · Est. 2013
@@ -829,7 +1043,7 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
         {/* Stop 2: Living Lounge -> Dining & Wine Bar -> Turn into Kitchen Arch */}
         <section
           id="about"
-          className="mx-auto flex min-h-[155dvh] max-w-7xl scroll-mt-20 items-end px-4 pt-24 pb-32 sm:px-8 md:min-h-[135dvh] md:items-center md:py-24"
+          className="mx-auto flex min-h-[120lvh] max-w-7xl scroll-mt-20 items-end px-4 pt-24 pb-32 sm:px-8 md:min-h-[115lvh] md:items-center md:py-24"
         >
           <div className="max-w-lg">
             <p className="font-mono text-[11px] tracking-[0.12em] text-[#E8CFA4] uppercase">
@@ -856,7 +1070,7 @@ function WalkthroughStage({onExploreServices, reducedMotionRef}: WalkthroughStag
         {/* Stop 3: Kitchen Arch -> Corridor -> Sunlit Master Suite & End Glass */}
         <section
           id="projects"
-          className="mx-auto flex min-h-[170dvh] max-w-7xl scroll-mt-20 flex-col justify-between gap-16 px-4 pt-24 pb-32 sm:px-8 md:min-h-[130dvh] md:py-24"
+          className="mx-auto flex min-h-[128lvh] max-w-7xl scroll-mt-20 flex-col justify-between gap-16 px-4 pt-24 pb-32 sm:px-8 md:min-h-[115lvh] md:py-24"
         >
           <div className="mt-auto max-w-lg md:my-auto">
             <p className="font-mono text-[11px] tracking-[0.12em] text-[#E8CFA4] uppercase">
@@ -963,9 +1177,9 @@ export default function App() {
             className="inline-flex items-center gap-2.5 font-display text-sm font-semibold tracking-[-0.03em] text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#E8CFA4] sm:text-lg"
           >
             <img
-              src="/assets/opt/header-logo.webp"
+              src="/assets/opt/header-logo.webp?v=2"
               alt="Suthar's Interior logo"
-              className="h-8 w-auto shrink-0 rounded-[2px] sm:h-9"
+              className="h-8 w-auto shrink-0 sm:h-9"
             />
             <span>Suthar&apos;s Interior</span>
           </a>
@@ -1317,15 +1531,13 @@ export default function App() {
           {/* Thin Logo Wording Band + Vasant Suthar (Above), Devam Mistry & Email */}
           <div className="flex flex-col justify-between gap-6 border-t border-[#2E261E] pt-6 sm:flex-row sm:items-center">
             <div className="flex flex-wrap items-center gap-5">
-              <div className="aspect-[2/1] h-11 overflow-hidden bg-[#F5F0E6] sm:h-12">
-                <img
-                  src="/assets/opt/studio-logo.webp"
-                  alt="Suthar's Interior logo"
-                  loading="lazy"
-                  decoding="async"
-                  className="block h-full w-full object-cover object-center"
-                />
-              </div>
+              <img
+                src="/assets/opt/studio-logo.webp?v=2"
+                alt="Suthar's Interior logo"
+                loading="lazy"
+                decoding="async"
+                className="block h-11 w-auto sm:h-12"
+              />
               <p className="font-mono text-[11px] tracking-[0.06em] text-[#8E8377] tabular-nums">
                 Est. 2013 · © {CURRENT_YEAR} Suthar&apos;s Interior
               </p>

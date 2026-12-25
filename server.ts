@@ -193,6 +193,22 @@ async function createAppServer() {
     res.sendFile(target);
   });
 
+  // Serve tab favicons directly with image/png in both dev and production
+  for (const iconName of ['favicon-32.png', 'favicon.png', 'apple-touch-icon.png']) {
+    app.get(`/${iconName}`, (_req: Request, res: Response, next) => {
+      const iconDev = path.resolve(__dirname, `public/${iconName}`);
+      const iconProd = path.resolve(__dirname, `dist/${iconName}`);
+      const target = fs.existsSync(iconDev) ? iconDev : iconProd;
+      if (!fs.existsSync(target)) {
+        next();
+        return;
+      }
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+      res.sendFile(target);
+    });
+  }
+
   // Direct Express static serving for /assets with 30-day immutable caching (bypasses Vite dev middleware overhead)
   const publicAssetsDir = path.resolve(__dirname, 'public/assets');
   app.use(
@@ -296,8 +312,20 @@ async function createAppServer() {
 
   if (isProduction) {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '30d',
+        immutable: true,
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      }),
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

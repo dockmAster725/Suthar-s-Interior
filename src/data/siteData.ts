@@ -54,8 +54,8 @@ export const STUDIO_HUB_LOCATIONS: readonly StudioHubLocation[] = [
     summary:
       'CNC panel sizing, 150-ton cold-press lamination, automated edge-banding, and knock-down joinery unit.',
     mapsHref: 'https://maps.app.goo.gl/Hk83Bv1gJNBCFeAb7?g_st=aw',
-    mapX: 5.0,
-    mapY: 77.5,
+    mapX: 1.8,
+    mapY: 75.0,
   },
 ] as const;
 
@@ -155,7 +155,7 @@ export const PROCESS_STEPS = [
     index: '/03',
     title: 'Development',
     description: 'We refine materials, lighting, furniture, and spatial details.',
-    photo: '/assets/forma/process-3.png',
+    photo: '/assets/forma/process-3.webp',
     photoAlt: '3D wireframe perspective refining interior volumes and joinery',
     photoBoost: false,
     cardOrder: 'order-5 xl:order-6',
@@ -165,7 +165,7 @@ export const PROCESS_STEPS = [
     index: '/04',
     title: 'Execution',
     description: 'We execute the design with consistency and attention to detail.',
-    photo: '/assets/forma/process-4.png',
+    photo: '/assets/forma/process-4.webp',
     photoAlt: 'Detailed isometric architectural interior render ready for execution',
     photoBoost: false,
     cardOrder: 'order-7 xl:order-8',

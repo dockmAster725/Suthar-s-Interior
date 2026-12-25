@@ -4,14 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Suthar's Interior — Architecture &amp; Spatial Craft</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=1" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?v=1" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=1" />
     <meta
       name="description"
-      content="Suthar's Interior — Ahmedabad architecture and bespoke interior studio specializing in POP & false ceilings, electric work, custom furniture, furnishing, aluminium partitions, paint work, and 2D–3D design."
+      content="Interior studio shaping residential and commercial spaces since 2013."
     />
     <meta property="og:title" content="Suthar's Interior — Architecture & Spatial Craft" />
     <meta
       property="og:description"
-      content="Suthar's Interior — Ahmedabad architecture and bespoke interior studio shaping residential and commercial spaces since 2013."
+      content="Interior studio shaping residential and commercial spaces since 2013."
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -21,12 +24,6 @@
     <link
       href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400..700;1,400..600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap"
       rel="stylesheet"
-    />
-    <link
-      rel="preload"
-      as="image"
-      href="/assets/frames-hd/Untitled_design__2_-0001_f131f927.webp"
-      fetchpriority="high"
     />
     <script>
       (function () {
@@ -38,16 +35,25 @@
               (conn.effectiveType === '2g' ||
                 conn.effectiveType === 'slow-2g' ||
                 conn.effectiveType === '3g'));
-          var tag = low ? 'mob' : 'hd';
-          var openUrl = '/assets/packs/' + tag + '-open.pak';
-          var sparseUrl = '/assets/packs/' + tag + '-sparse.pak';
-          window.__SUTHAR_PACK_PREFETCH__ = {
+          var isMobile = window.innerWidth < 768;
+          var tag = low || isMobile ? 'mob' : 'hd';
+          var frame0Url =
+            tag === 'mob'
+              ? '/assets/frames-mob/Untitled_design__2_-0001_f131f927.webp'
+              : '/assets/frames-hd/Untitled_design__2_-0001_f131f927.webp';
+          var preloadLink = document.createElement('link');
+          preloadLink.rel = 'preload';
+          preloadLink.as = 'image';
+          preloadLink.href = frame0Url;
+          preloadLink.setAttribute('fetchpriority', 'high');
+          document.head.appendChild(preloadLink);
+
+          var openPackUrl = '/assets/packs/' + tag + '-fast-open.pak';
+          window.__SUTHAR_FAST_PREFETCH__ = {
             tag: tag,
-            openUrl: openUrl,
-            sparseUrl: sparseUrl,
-            openPromise: fetch(openUrl, {priority: 'high'}),
-            sparsePromise: fetch(sparseUrl, {priority: 'auto'}),
+            promise: fetch(openPackUrl, {priority: 'high'}),
           };
+
           if ('serviceWorker' in navigator) {
             navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(function () {});
           }
